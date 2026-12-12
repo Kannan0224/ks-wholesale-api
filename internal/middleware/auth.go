@@ -1,0 +1,177 @@
+package middleware
+
+import (
+	"log"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"ks-wholesale-api/internal/auth"
+	"ks-wholesale-api/internal/models"
+)
+
+const (
+	ContextUserIDKey      = "auth_user_id"
+	ContextRoleKey        = "auth_role"
+	ContextAccountTypeKey = "auth_account_type"
+	ContextMerchantIDKey  = "auth_merchant_id"
+)
+
+// CORS enforces a strict origin allowlist and never reflects wildcard origins with credentials.
+func CORS(allowedOrigins string) gin.HandlerFunc {
+	allowAll := false
+	allowed := make(map[string]struct{})
+	for _, raw := range strings.Split(allowedOrigins, ",") {
+		o := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if o == "" {
+			continue
+		}
+		if o == "*" {
+			allowAll = true
+			continue
+		}
+		allowed[o] = struct{}{}
+	}
+
+	return func(c *gin.Context) {
+		c.Header("Vary", "Origin")
+		origin := strings.TrimRight(strings.TrimSpace(c.GetHeader("Origin")), "/")
+
+		if origin != "" {
+			if _, ok := allowed[origin]; ok {
+				c.Header("Access-Control-Allow-Origin", origin)
+				c.Header("Access-Control-Allow-Credentials", "true")
+			} else if allowAll {
+				c.Header("Access-Control-Allow-Origin", "*")
+			}
+		}
+
+		c.Header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+		c.Header("Access-Control-Allow-Methods", "GET, POST, PATCH, PUT, DELETE, OPTIONS")
+		c.Header("Access-Control-Max-Age", "600")
+
+		if c.Request.Method == http.MethodOptions {
+			c.AbortWithStatus(http.StatusNoContent)
+			return
+		}
+		c.Next()
+	}
+}
+
+// SecurityHeaders attaches defensive HTTP security headers appropriate for APIs and static uploads.
+func SecurityHeaders(env string) gin.HandlerFunc {
+	isProd := env == "production"
+	return func(c *gin.Context) {
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Header("X-Frame-Options", "DENY")
+		c.Header("Referrer-Policy", "strict-origin-when-cross-origin")
+		c.Header("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+
+		if isProd || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https") {
+			c.Header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+
+		if strings.HasPrefix(c.Request.URL.Path, "/uploads/") {
+			c.Header("Cross-Origin-Resource-Policy", "cross-origin")
+		} else {
+			c.Header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
+		}
+
+		c.Next()
+	}
+}
+
+// NoCache prevents intermediaries and browsers from caching sensitive auth or admin responses.
+func NoCache() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store, no-cache, must-revalidate, private")
+		c.Header("Pragma", "no-cache")
+		c.Next()
+	}
+}
+
+// MaxBodyBytes bounds incoming request payloads to protect against OOM / body-flood DoS.
+func MaxBodyBytes(limit int64) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.Body != nil && limit > 0 {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+		}
+		c.Next()
+	}
+}
+
+// AccessLog emits concise request logs without leaking Authorization headers, OTPs, or request bodies.
+func AccessLog(env string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		start := time.Now()
+		path := c.Request.URL.Path
+		method := c.Request.Method
+
+		c.Next()
+
+		status := c.Writer.Status()
+		latency := time.Since(start)
+		clientIP := ExtractClientIP(c, env)
+		log.Printf("http method=%s path=%s status=%d latency=%s ip=%s", method, path, status, latency.Round(time.Millisecond), clientIP)
+	}
+}
+
+// AuthRequired enforces a valid Bearer JWT on protected endpoints.
+func AuthRequired(jwtMgr *auth.JWTManager) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		header := c.GetHeader("Authorization")
+		if !strings.HasPrefix(header, "Bearer ") {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "missing bearer token"})
+			return
+		}
+		tokenStr := strings.TrimSpace(strings.TrimPrefix(header, "Bearer "))
+		claims, err := jwtMgr.VerifyToken(tokenStr)
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "invalid or expired token"})
+			return
+		}
+		c.Set(ContextUserIDKey, claims.UserID)
+		c.Set(ContextRoleKey, claims.Role)
+		c.Set(ContextAccountTypeKey, claims.AccountType)
+		c.Set(ContextMerchantIDKey, claims.MerchantID)
+		c.Next()
+	}
+}
+
+// OptionalAuth resolves Bearer JWT identity when provided on public catalog routes without rejecting guests.
+func OptionalAuth(jwtMgr *auth.JWTManager) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		header := c.GetHeader("Authorization")
+		if strings.HasPrefix(header, "Bearer ") {
+			tokenStr := strings.TrimSpace(strings.TrimPrefix(header, "Bearer "))
+			if tokenStr != "" {
+				claims, err := jwtMgr.VerifyToken(tokenStr)
+				if err == nil {
+					c.Set(ContextUserIDKey, claims.UserID)
+					c.Set(ContextRoleKey, claims.Role)
+					c.Set(ContextAccountTypeKey, claims.AccountType)
+					c.Set(ContextMerchantIDKey, claims.MerchantID)
+				}
+			}
+		}
+		c.Next()
+	}
+}
+
+// AdminRequired ensures the authenticated JWT carries admin role.
+func AdminRequired() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		roleVal, exists := c.Get(ContextRoleKey)
+		if !exists {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized"})
+			return
+		}
+		role, ok := roleVal.(models.UserRole)
+		if !ok || role != models.RoleAdmin {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "admin access required"})
+			return
+		}
+		c.Next()
+	}
+}

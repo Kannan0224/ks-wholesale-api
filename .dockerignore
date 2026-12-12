@@ -1,0 +1,10 @@
+.git
+.gitignore
+.env
+.env.*
+data/
+uploads/
+*.tmp
+*.md
+*_test.go
+.DS_Store

@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
+	"strings"
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -11,20 +13,31 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
-const queryTimeout = 5 * time.Second
+const (
+	queryTimeout   = 5 * time.Second
+	connectTimeout = 20 * time.Second
+)
 
 // Connect opens a MongoDB connection pool, verifies connectivity, and ensures indexes.
 func Connect(uri, dbName string) (*mongo.Client, *mongo.Database, error) {
-	client, err := mongo.Connect(options.Client().ApplyURI(uri))
+	clientOpts := options.Client().
+		ApplyURI(uri).
+		SetConnectTimeout(10 * time.Second).
+		SetServerSelectionTimeout(15 * time.Second)
+
+	client, err := mongo.Connect(clientOpts)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
 	defer cancel()
 
 	if err := client.Ping(ctx, nil); err != nil {
 		_ = client.Disconnect(context.Background())
+		if strings.Contains(err.Error(), "tls: internal error") {
+			return nil, nil, fmt.Errorf("%w (hint: verify MongoDB Atlas Network Access -> IP Access List allows this host's outbound IP, or 0.0.0.0/0 for cloud containers with dynamic IPs)", err)
+		}
 		return nil, nil, err
 	}
 

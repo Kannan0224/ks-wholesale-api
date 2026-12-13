@@ -45,10 +45,10 @@ type OfferFilter struct {
 }
 
 type OTPRecord struct {
-	Phone     string    `bson:"phone"`
-	Code      string    `bson:"code"`
-	ExpiresAt time.Time `bson:"expiresAt"`
-	Attempts  int       `bson:"attempts"`
+	Phone     string
+	Code      string
+	ExpiresAt time.Time
+	Attempts  int
 }
 
 type CategoryRepository interface {
@@ -102,10 +102,20 @@ type OfferRepository interface {
 	Delete(id string) error
 }
 
+type AddressRepository interface {
+	ListByUser(userID string) ([]models.UserAddress, error)
+	FindByID(id, userID string) (models.UserAddress, error)
+	Create(addr models.UserAddress) (models.UserAddress, error)
+	Update(addr models.UserAddress) (models.UserAddress, error)
+	SetDefault(id, userID string) (models.UserAddress, error)
+	Delete(id, userID string) error
+}
+
 // Repositories groups domain repositories constructed by RepositoryFactory.
 type Repositories struct {
 	Categories  CategoryRepository
 	Users       UserRepository
+	Addresses   AddressRepository
 	Products    ProductRepository
 	Orders      OrderRepository
 	Merchants   MerchantRepository

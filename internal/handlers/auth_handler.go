@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 	"ks-wholesale-api/internal/auth"
@@ -25,12 +26,19 @@ var phoneRegex = regexp.MustCompile(`^[6-9]\d{9}$`)
 type AuthHandler struct {
 	users     repository.UserRepository
 	merchants repository.MerchantRepository
+	addresses repository.AddressRepository
 	jwtMgr    *auth.JWTManager
 	env       string
 }
 
-func NewAuthHandler(users repository.UserRepository, merchants repository.MerchantRepository, jwtMgr *auth.JWTManager, env string) *AuthHandler {
-	return &AuthHandler{users: users, merchants: merchants, jwtMgr: jwtMgr, env: env}
+func NewAuthHandler(
+	users repository.UserRepository,
+	merchants repository.MerchantRepository,
+	addresses repository.AddressRepository,
+	jwtMgr *auth.JWTManager,
+	env string,
+) *AuthHandler {
+	return &AuthHandler{users: users, merchants: merchants, addresses: addresses, jwtMgr: jwtMgr, env: env}
 }
 
 type sendOTPRequest struct {
@@ -83,7 +91,7 @@ func (h *AuthHandler) SendOTP(c *gin.Context) {
 }
 
 type signupRequest struct {
-	Name    string `json:"name" binding:"required,min=2,max=80"`
+	Name    string `json:"name" binding:"required,max=80"`
 	Phone   string `json:"phone" binding:"required"`
 	Email   string `json:"email" binding:"max=120"`
 	Address string `json:"address" binding:"max=300"`
@@ -98,6 +106,11 @@ func (h *AuthHandler) Signup(c *gin.Context) {
 	var req signupRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "name, valid phone, and 6-digit OTP are required"})
+		return
+	}
+	trimmedName := strings.TrimSpace(req.Name)
+	if utf8.RuneCountInString(trimmedName) < 4 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "full name must be at least 4 characters"})
 		return
 	}
 	phone := normalizePhone(req.Phone)
@@ -131,7 +144,7 @@ func (h *AuthHandler) Signup(c *gin.Context) {
 
 	// Self-signup always creates a standard customer account; role cannot be escalated.
 	user, err := h.users.Create(models.User{
-		Name:           strings.TrimSpace(req.Name),
+		Name:           trimmedName,
 		Phone:          phone,
 		Email:          email,
 		Role:           models.RoleUser,
@@ -151,6 +164,35 @@ func (h *AuthHandler) Signup(c *gin.Context) {
 		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create account"})
 		return
+	}
+
+	if h.addresses != nil && (user.Address != "" || user.City != "") {
+		addrLine := user.Address
+		if addrLine == "" {
+			addrLine = user.City
+		}
+		city := user.City
+		if city == "" {
+			city = "Madurai"
+		}
+		pin := user.Pincode
+		if pin == "" {
+			pin = "625001"
+		}
+		if _, addrErr := h.addresses.Create(models.UserAddress{
+			UserID:        user.ID,
+			Label:         "Primary",
+			RecipientName: user.Name,
+			Phone:         user.Phone,
+			AddressLine:   addrLine,
+			City:          city,
+			State:         user.State,
+			Country:       user.Country,
+			Pincode:       pin,
+			IsDefault:     true,
+		}); addrErr != nil {
+			log.Printf("warn: failed to seed initial address for user %s: %v", user.ID, addrErr)
+		}
 	}
 
 	token, err := h.jwtMgr.GenerateToken(user)

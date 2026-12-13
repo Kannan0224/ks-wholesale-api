@@ -25,7 +25,7 @@ COPY --from=builder --chown=65532:65532 /out/uploads /app/uploads
 
 ENV PORT=8080 \
     APP_ENV=production \
-    STORE_TYPE=mongodb \
+    STORE_TYPE=postgres \
     UPLOAD_DIR=/app/uploads
 
 USER 65532:65532

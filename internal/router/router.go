@@ -31,11 +31,12 @@ func New(cfg config.Config, repos repository.Repositories) *gin.Engine {
 
 	jwtMgr := auth.NewJWTManager(cfg.JWTSecret, cfg.JWTTTL)
 
-	authHandler := handlers.NewAuthHandler(repos.Users, repos.Merchants, jwtMgr, cfg.Env)
+	authHandler := handlers.NewAuthHandler(repos.Users, repos.Merchants, repos.Addresses, jwtMgr, cfg.Env)
 	productHandler := handlers.NewProductHandler(repos.Products, repos.Categories, repos.Offers, cfg.UploadDir)
-	orderHandler := handlers.NewOrderHandler(repos.Orders, repos.Products, repos.Users, repos.Merchants, repos.Offers)
+	orderHandler := handlers.NewOrderHandler(repos.Orders, repos.Products, repos.Users, repos.Merchants, repos.Offers, repos.Addresses)
 	merchantHandler := handlers.NewMerchantHandler(repos.Merchants, repos.Users)
 	offerHandler := handlers.NewOfferHandler(repos.Offers, repos.Products, repos.Merchants, repos.Users)
+	addressHandler := handlers.NewAddressHandler(repos.Addresses, repos.Users)
 
 	otpSendLimiter := middleware.NewRateLimiter(10, time.Minute)
 	authVerifyLimiter := middleware.NewRateLimiter(20, time.Minute)
@@ -86,6 +87,12 @@ func New(cfg config.Config, repos repository.Repositories) *gin.Engine {
 			authed.GET("/auth/me", authHandler.Me)
 			authed.PATCH("/auth/me", authHandler.UpdateMe)
 			authed.GET("/merchant/profile", merchantHandler.MyProfile)
+
+			authed.GET("/addresses", addressHandler.ListMyAddresses)
+			authed.POST("/addresses", addressHandler.CreateAddress)
+			authed.PATCH("/addresses/:id", addressHandler.UpdateAddress)
+			authed.PATCH("/addresses/:id/default", addressHandler.SetDefaultAddress)
+			authed.DELETE("/addresses/:id", addressHandler.DeleteAddress)
 
 			authed.POST("/orders", orderHandler.PlaceUserOrder)
 			authed.GET("/orders", orderHandler.ListMyOrders)

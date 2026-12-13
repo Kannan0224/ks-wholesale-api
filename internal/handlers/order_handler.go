@@ -24,6 +24,7 @@ type OrderHandler struct {
 	users     repository.UserRepository
 	merchants repository.MerchantRepository
 	offers    repository.OfferRepository
+	addresses repository.AddressRepository
 }
 
 func NewOrderHandler(
@@ -32,6 +33,7 @@ func NewOrderHandler(
 	users repository.UserRepository,
 	merchants repository.MerchantRepository,
 	offers repository.OfferRepository,
+	addresses repository.AddressRepository,
 ) *OrderHandler {
 	return &OrderHandler{
 		orders:    orders,
@@ -39,6 +41,7 @@ func NewOrderHandler(
 		users:     users,
 		merchants: merchants,
 		offers:    offers,
+		addresses: addresses,
 	}
 }
 
@@ -51,6 +54,7 @@ type placeOrderReq struct {
 	Items           []placeOrderItemReq    `json:"items" binding:"required,min=1,max=100"`
 	PaymentMode     string                 `json:"paymentMode" binding:"required,oneof=upi cod debt"`
 	DispatchSlot    string                 `json:"dispatchSlot" binding:"max=100"`
+	AddressID       string                 `json:"addressId" binding:"max=64"`
 	DeliveryAddress models.DeliveryAddress `json:"deliveryAddress"`
 }
 
@@ -125,6 +129,21 @@ func (h *OrderHandler) PlaceUserOrder(c *gin.Context) {
 	}
 
 	addr := req.DeliveryAddress
+	if req.AddressID != "" && h.addresses != nil {
+		saved, addrErr := h.addresses.FindByID(req.AddressID, userID)
+		if addrErr != nil {
+			h.rollbackReserved(reserved)
+			c.JSON(http.StatusBadRequest, gin.H{"error": "selected delivery address not found"})
+			return
+		}
+		addr = models.DeliveryAddress{
+			RecipientName: saved.RecipientName,
+			Phone:         saved.Phone,
+			AddressLine:   saved.AddressLine,
+			City:          saved.City,
+			Pincode:       saved.Pincode,
+		}
+	}
 	if addr.RecipientName == "" {
 		addr.RecipientName = user.Name
 		if linkedMerchant != nil {

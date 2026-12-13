@@ -7,7 +7,7 @@ import (
 
 	"ks-wholesale-api/internal/config"
 	"ks-wholesale-api/internal/repository"
-	"ks-wholesale-api/internal/repository/mongodb"
+	"ks-wholesale-api/internal/repository/postgres"
 	"ks-wholesale-api/internal/repository/store"
 )
 
@@ -22,27 +22,34 @@ func NewRepositoryFactory(cfg config.Config) *RepositoryFactory {
 
 func (f *RepositoryFactory) Create() (repository.Repositories, error) {
 	switch f.cfg.StoreType {
-	case "mongodb", "":
-		client, db, err := mongodb.Connect(f.cfg.MongoURI, f.cfg.MongoDB)
+	case "postgres", "neon", "":
+		connURL := f.cfg.DatabaseURL
+		if connURL == "" {
+			connURL = f.cfg.DatabaseDirectURL
+		}
+		if connURL == "" {
+			return repository.Repositories{}, fmt.Errorf("DATABASE_URL must be configured when store=%s", f.cfg.StoreType)
+		}
+		pool, err := postgres.Connect(connURL)
 		if err != nil {
 			return repository.Repositories{}, err
 		}
 		return repository.Repositories{
-			Categories: mongodb.NewCategoryRepo(db),
-			Users:      mongodb.NewUserRepo(db),
-			Products:   mongodb.NewProductRepo(db),
-			Orders:     mongodb.NewOrderRepo(db),
-			Merchants:  mongodb.NewMerchantRepo(db),
-			Offers:     mongodb.NewOfferRepo(db),
+			Categories: postgres.NewCategoryRepo(pool),
+			Users:      postgres.NewUserRepo(pool),
+			Addresses:  postgres.NewAddressRepo(pool),
+			Products:   postgres.NewProductRepo(pool),
+			Orders:     postgres.NewOrderRepo(pool),
+			Merchants:  postgres.NewMerchantRepo(pool),
+			Offers:     postgres.NewOfferRepo(pool),
 			HealthCheck: func() error {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
-				return client.Ping(ctx, nil)
+				return pool.Ping(ctx)
 			},
 			Close: func() error {
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				return client.Disconnect(ctx)
+				pool.Close()
+				return nil
 			},
 		}, nil
 
@@ -54,6 +61,7 @@ func (f *RepositoryFactory) Create() (repository.Repositories, error) {
 		return repository.Repositories{
 			Categories:  store.NewCategoryRepo(ds),
 			Users:       store.NewUserRepo(ds),
+			Addresses:   store.NewAddressRepo(ds),
 			Products:    store.NewProductRepo(ds),
 			Orders:      store.NewOrderRepo(ds),
 			Merchants:   store.NewMerchantRepo(ds),
@@ -70,6 +78,7 @@ func (f *RepositoryFactory) Create() (repository.Repositories, error) {
 		return repository.Repositories{
 			Categories:  store.NewCategoryRepo(ds),
 			Users:       store.NewUserRepo(ds),
+			Addresses:   store.NewAddressRepo(ds),
 			Products:    store.NewProductRepo(ds),
 			Orders:      store.NewOrderRepo(ds),
 			Merchants:   store.NewMerchantRepo(ds),

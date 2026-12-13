@@ -9,37 +9,44 @@ import (
 	"ks-wholesale-api/internal/config"
 	"ks-wholesale-api/internal/factory"
 	"ks-wholesale-api/internal/models"
-	"ks-wholesale-api/internal/repository/mongodb"
+	"ks-wholesale-api/internal/repository/postgres"
 )
 
 func main() {
-	reset := flag.Bool("reset", false, "drop existing collections before seeding")
+	reset := flag.Bool("reset", false, "truncate existing tables before seeding")
 	flag.Parse()
 
 	cfg := config.Load()
-	client, db, err := mongodb.Connect(cfg.MongoURI, cfg.MongoDB)
-	if err != nil {
-		log.Fatalf("mongodb connect failed (%s): %v", config.RedactURI(cfg.MongoURI), err)
-	}
-	defer client.Disconnect(context.Background())
 
 	if *reset {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		for _, coll := range []string{"categories", "products", "users", "merchants", "merchant_ledgers", "special_offers", "orders"} {
-			_ = db.Collection(coll).Drop(ctx)
+		if cfg.StoreType != "postgres" && cfg.StoreType != "neon" && cfg.StoreType != "" {
+			log.Fatalf("-reset is only supported for postgres/neon store (got %q)", cfg.StoreType)
 		}
-		cancel()
-		log.Println("Dropped existing collections in", cfg.MongoDB)
-		// Re-ensure indexes after dropping collections
-		_, db, err = mongodb.Connect(cfg.MongoURI, cfg.MongoDB)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		connURL := cfg.DatabaseDirectURL
+		if connURL == "" {
+			connURL = cfg.DatabaseURL
+		}
+		pool, err := postgres.Connect(connURL)
 		if err != nil {
-			log.Fatalf("failed to re-create indexes: %v", err)
+			cancel()
+			log.Fatalf("postgres connect failed: %v", err)
 		}
+		_, err = pool.Exec(ctx, `TRUNCATE TABLE merchant_ledgers, order_items, orders, special_offers, products, user_addresses, users, otp_codes, merchants, categories CASCADE`)
+		pool.Close()
+		cancel()
+		if err != nil {
+			log.Fatalf("failed to reset postgres tables: %v", err)
+		}
+		log.Println("Cleared existing Postgres tables cleanly")
 	}
 
 	repos, err := factory.NewRepositoryFactory(cfg).Create()
 	if err != nil {
-		log.Fatalf("failed to create mongodb repositories: %v", err)
+		log.Fatalf("failed to create %s repositories: %v", cfg.StoreType, err)
+	}
+	if repos.Close != nil {
+		defer repos.Close()
 	}
 
 	now := time.Now().UTC()
@@ -60,28 +67,106 @@ func main() {
 		}
 	}
 
+	merchants := []struct {
+		m    models.Merchant
+		debt float64
+		note string
+	}{
+		{
+			m: models.Merchant{
+				ID: "merch-001", BusinessName: "Sri Murugan Super Market", OwnerName: "Muruganathan K",
+				Phone: "9876501122", City: "Madurai", CreditLimit: 150000, Status: models.MerchantActive, Notes: "Weekly wholesale buyer",
+			},
+			debt: 24500, note: "Opening balance recorded by Admin",
+		},
+		{
+			m: models.Merchant{
+				ID: "merch-002", BusinessName: "Meenakshi Provision Stores", OwnerName: "Selvamani R",
+				Phone: "9842103344", City: "Trichy", CreditLimit: 100000, Status: models.MerchantActive, Notes: "Prefers morning dispatch",
+			},
+			debt: 14200, note: "Initial credit invoice balance",
+		},
+		{
+			m: models.Merchant{
+				ID: "merch-003", BusinessName: "Kaveri Mini Mart", OwnerName: "Karthikeyan V",
+				Phone: "9789005566", City: "Thanjavur", CreditLimit: 75000, Status: models.MerchantActive, Notes: "All dues settled",
+			},
+			debt: 0, note: "",
+		},
+	}
+	for _, entry := range merchants {
+		if _, err := repos.Merchants.FindByID(entry.m.ID); err != nil {
+			if _, err := repos.Merchants.CreateWithOpeningDebt(entry.m, entry.debt, entry.note, "usr-admin-01"); err != nil {
+				log.Fatalf("seed merchant %s: %v", entry.m.ID, err)
+			}
+		}
+	}
+
 	users := []models.User{
 		{
 			ID: "usr-user-01", Name: "Arjun Kumar", Phone: "9876543210", Email: "arjun@example.com",
-			Role: models.RoleUser, AccountType: models.AccountTypeUser, City: "Madurai", Language: "en", WhatsappAlerts: true, CreatedAt: now.AddDate(0, -2, 0),
+			Role: models.RoleUser, AccountType: models.AccountTypeUser,
+			Address: "42 West Masi Street", City: "Madurai", State: "Tamil Nadu", Country: "India", Pincode: "625001",
+			Language: "en", WhatsappAlerts: true, CreatedAt: now.AddDate(0, -2, 0),
 		},
 		{
 			ID: "usr-user-02", Name: "Priya Nair", Phone: "9840112233", Email: "priya@example.com",
-			Role: models.RoleUser, AccountType: models.AccountTypeUser, City: "Chennai", Language: "en", WhatsappAlerts: true, CreatedAt: now.AddDate(0, -1, -5),
+			Role: models.RoleUser, AccountType: models.AccountTypeUser,
+			Address: "18 Anna Nagar East", City: "Chennai", State: "Tamil Nadu", Country: "India", Pincode: "600102",
+			Language: "en", WhatsappAlerts: true, CreatedAt: now.AddDate(0, -1, -5),
 		},
 		{
 			ID: "usr-admin-01", Name: "KS Admin", Phone: "9999999999", Email: "admin@kswholesale.in",
-			Role: models.RoleAdmin, AccountType: models.AccountTypeUser, City: "Madurai", Language: "en", WhatsappAlerts: true, CreatedAt: now.AddDate(0, -6, 0),
+			Role: models.RoleAdmin, AccountType: models.AccountTypeUser,
+			Address: "14 East Market Yard", City: "Madurai", State: "Tamil Nadu", Country: "India", Pincode: "625001",
+			Language: "en", WhatsappAlerts: true, CreatedAt: now.AddDate(0, -6, 0),
 		},
 		{
 			ID: "usr-merch-01", Name: "Muruganathan K", Phone: "9876501122", Email: "murugan@example.com",
-			Role: models.RoleUser, AccountType: models.AccountTypeMerchant, MerchantID: "merch-001", City: "Madurai", Language: "en", WhatsappAlerts: true, CreatedAt: now.AddDate(0, -3, 0),
+			Role: models.RoleUser, AccountType: models.AccountTypeMerchant, MerchantID: "merch-001",
+			Address: "104 Bypass Road", City: "Madurai", State: "Tamil Nadu", Country: "India", Pincode: "625016",
+			Language: "en", WhatsappAlerts: true, CreatedAt: now.AddDate(0, -3, 0),
 		},
 	}
 	for _, u := range users {
 		if _, err := repos.Users.FindByID(u.ID); err != nil {
 			if _, err := repos.Users.Create(u); err != nil {
 				log.Printf("skip/err user %s: %v", u.Phone, err)
+			}
+		}
+	}
+
+	seedAddresses := []models.UserAddress{
+		{
+			ID: "addr-user-01-home", UserID: "usr-user-01", Label: "Home", RecipientName: "Arjun Kumar",
+			Phone: "9876543210", AddressLine: "42 West Masi Street", City: "Madurai", State: "Tamil Nadu",
+			Country: "India", Pincode: "625001", IsDefault: true,
+		},
+		{
+			ID: "addr-user-01-office", UserID: "usr-user-01", Label: "Warehouse", RecipientName: "Arjun Stores Godown",
+			Phone: "9876543210", AddressLine: "Plot 9 SIDCO Industrial Estate", City: "Madurai", State: "Tamil Nadu",
+			Country: "India", Pincode: "625007", IsDefault: false,
+		},
+		{
+			ID: "addr-user-02-home", UserID: "usr-user-02", Label: "Home", RecipientName: "Priya Nair",
+			Phone: "9840112233", AddressLine: "18 Anna Nagar East", City: "Chennai", State: "Tamil Nadu",
+			Country: "India", Pincode: "600102", IsDefault: true,
+		},
+		{
+			ID: "addr-merch-01-shop", UserID: "usr-merch-01", Label: "Main Shop", RecipientName: "Sri Murugan Super Market",
+			Phone: "9876501122", AddressLine: "104 Bypass Road", City: "Madurai", State: "Tamil Nadu",
+			Country: "India", Pincode: "625016", IsDefault: true,
+		},
+		{
+			ID: "addr-merch-01-godown", UserID: "usr-merch-01", Label: "Godown", RecipientName: "Sri Murugan Storage",
+			Phone: "9876501122", AddressLine: "Gate 4 Kappalur Market Yard", City: "Madurai", State: "Tamil Nadu",
+			Country: "India", Pincode: "625008", IsDefault: false,
+		},
+	}
+	for _, a := range seedAddresses {
+		if _, err := repos.Addresses.FindByID(a.ID, a.UserID); err != nil {
+			if _, err := repos.Addresses.Create(a); err != nil {
+				log.Printf("skip/err address %s: %v", a.ID, err)
 			}
 		}
 	}
@@ -174,41 +259,6 @@ func main() {
 		}
 	}
 
-	merchants := []struct {
-		m    models.Merchant
-		debt float64
-		note string
-	}{
-		{
-			m: models.Merchant{
-				ID: "merch-001", BusinessName: "Sri Murugan Super Market", OwnerName: "Muruganathan K",
-				Phone: "9876501122", City: "Madurai", CreditLimit: 150000, Status: models.MerchantActive, Notes: "Weekly wholesale buyer",
-			},
-			debt: 24500, note: "Opening balance recorded by Admin",
-		},
-		{
-			m: models.Merchant{
-				ID: "merch-002", BusinessName: "Meenakshi Provision Stores", OwnerName: "Selvamani R",
-				Phone: "9842103344", City: "Trichy", CreditLimit: 100000, Status: models.MerchantActive, Notes: "Prefers morning dispatch",
-			},
-			debt: 14200, note: "Initial credit invoice balance",
-		},
-		{
-			m: models.Merchant{
-				ID: "merch-003", BusinessName: "Kaveri Mini Mart", OwnerName: "Karthikeyan V",
-				Phone: "9789005566", City: "Thanjavur", CreditLimit: 75000, Status: models.MerchantActive, Notes: "All dues settled",
-			},
-			debt: 0, note: "",
-		},
-	}
-	for _, entry := range merchants {
-		if _, err := repos.Merchants.FindByID(entry.m.ID); err != nil {
-			if _, err := repos.Merchants.CreateWithOpeningDebt(entry.m, entry.debt, entry.note, "usr-admin-01"); err != nil {
-				log.Fatalf("seed merchant %s: %v", entry.m.ID, err)
-			}
-		}
-	}
-
 	orders := []models.Order{
 		{
 			ID: "ord-8821", OrderNo: "KS-2026-8821", UserID: "usr-user-01", BuyerName: "Arjun Kumar", BuyerPhone: "9876543210", BuyerType: models.AccountTypeUser,
@@ -278,6 +328,6 @@ func main() {
 		}
 	}
 
-	log.Printf("Seeded MongoDB database %q cleanly (6 categories, %d products, %d users, %d merchants, %d orders, %d offers).",
-		cfg.MongoDB, len(products), len(users), len(merchants), len(orders), len(offers))
+	log.Printf("Seeded %s store cleanly (6 categories, %d products, %d users, %d merchants, %d orders, %d offers).",
+		cfg.StoreType, len(products), len(users), len(merchants), len(orders), len(offers))
 }

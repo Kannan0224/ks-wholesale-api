@@ -1,3 +1,9 @@
 data/
 uploads/
 *.tmp
+node_modules/
+.env
+.env.*
+!.env.example
+.neon
+node_modules/

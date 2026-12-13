@@ -259,7 +259,7 @@ func TestSecurityValidationAndInventoryBypassPrevention(t *testing.T) {
 	}
 
 	// 2. RedactURI masks credentials.
-	redacted := config.RedactURI("mongodb+srv://adminuser:supersecret@cluster0.example.mongodb.net/ks_store")
+	redacted := config.RedactURI("postgresql://adminuser:supersecret@ep-demo.neon.tech/neondb?sslmode=require")
 	if bytes.Contains([]byte(redacted), []byte("supersecret")) {
 		t.Fatalf("RedactURI leaked password: %s", redacted)
 	}
@@ -493,5 +493,114 @@ func TestMerchantPersonaAndScopedSpecialOffers(t *testing.T) {
 	_ = json.Unmarshal(profRec.Body.Bytes(), &profResp)
 	if profResp.Merchant.OutstandingDebt != 4100 {
 		t.Fatalf("expected updated debt 4100, got %v", profResp.Merchant.OutstandingDebt)
+	}
+}
+
+func TestMultiAddressLifecycle(t *testing.T) {
+	h := setupTestServer(t)
+
+	otpRec := doJSON(t, h, http.MethodPost, "/api/v1/auth/send-otp", "", map[string]string{"phone": "9822223333"})
+	var otpResp struct {
+		DevOTP string `json:"devOtp"`
+	}
+	_ = json.Unmarshal(otpRec.Body.Bytes(), &otpResp)
+
+	signupRec := doJSON(t, h, http.MethodPost, "/api/v1/auth/signup", "", map[string]string{
+		"name":    "Karthik Raja",
+		"phone":   "9822223333",
+		"address": "12 Gandhi Road",
+		"city":    "Madurai",
+		"state":   "Tamil Nadu",
+		"country": "India",
+		"pincode": "625001",
+		"otp":     otpResp.DevOTP,
+	})
+	if signupRec.Code != http.StatusCreated {
+		t.Fatalf("signup failed: %d %s", signupRec.Code, signupRec.Body.String())
+	}
+	var authResp struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(signupRec.Body.Bytes(), &authResp)
+	token := authResp.Token
+
+	// 1. Signup auto-creates Primary default address.
+	listRec := doJSON(t, h, http.MethodGet, "/api/v1/addresses", token, nil)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("list addresses failed: %d %s", listRec.Code, listRec.Body.String())
+	}
+	var listResp struct {
+		Items []models.UserAddress `json:"items"`
+	}
+	_ = json.Unmarshal(listRec.Body.Bytes(), &listResp)
+	if len(listResp.Items) != 1 || !listResp.Items[0].IsDefault || listResp.Items[0].City != "Madurai" {
+		t.Fatalf("expected 1 default Madurai address after signup, got %+v", listResp.Items)
+	}
+	firstID := listResp.Items[0].ID
+
+	// 2. Create second address ("Warehouse").
+	createRec := doJSON(t, h, http.MethodPost, "/api/v1/addresses", token, map[string]any{
+		"label":       "Warehouse",
+		"addressLine": "Plot 7 Kappalur Yard",
+		"city":        "Tirumangalam",
+		"state":       "Tamil Nadu",
+		"country":     "India",
+		"pincode":     "625706",
+	})
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create address failed: %d %s", createRec.Code, createRec.Body.String())
+	}
+	var createResp struct {
+		Address models.UserAddress `json:"address"`
+	}
+	_ = json.Unmarshal(createRec.Body.Bytes(), &createResp)
+	secondID := createResp.Address.ID
+	if createResp.Address.IsDefault {
+		t.Fatalf("expected second address not to auto-override default")
+	}
+
+	// 3. Set second address as default and verify /auth/me reflects it.
+	defRec := doJSON(t, h, http.MethodPatch, "/api/v1/addresses/"+secondID+"/default", token, nil)
+	if defRec.Code != http.StatusOK {
+		t.Fatalf("set default failed: %d %s", defRec.Code, defRec.Body.String())
+	}
+	meRec := doJSON(t, h, http.MethodGet, "/api/v1/auth/me", token, nil)
+	var meResp struct {
+		User models.User `json:"user"`
+	}
+	_ = json.Unmarshal(meRec.Body.Bytes(), &meResp)
+	if meResp.User.City != "Tirumangalam" || meResp.User.Pincode != "625706" {
+		t.Fatalf("expected /auth/me synced to Tirumangalam, got %+v", meResp.User)
+	}
+
+	// 4. Place order using selected addressId.
+	ordRec := doJSON(t, h, http.MethodPost, "/api/v1/orders", token, map[string]any{
+		"items":       []map[string]any{{"productId": "prod-001", "qty": 1}},
+		"paymentMode": "cod",
+		"addressId":   firstID,
+	})
+	if ordRec.Code != http.StatusCreated {
+		t.Fatalf("place order with addressId failed: %d %s", ordRec.Code, ordRec.Body.String())
+	}
+	var ordResp struct {
+		Order models.Order `json:"order"`
+	}
+	_ = json.Unmarshal(ordRec.Body.Bytes(), &ordResp)
+	if ordResp.Order.DeliveryAddress.AddressLine != "12 Gandhi Road" || ordResp.Order.DeliveryAddress.City != "Madurai" {
+		t.Fatalf("expected order delivery address from firstID, got %+v", ordResp.Order.DeliveryAddress)
+	}
+
+	// 5. Delete current default (secondID) and confirm firstID is promoted back to default.
+	delRec := doJSON(t, h, http.MethodDelete, "/api/v1/addresses/"+secondID, token, nil)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("delete address failed: %d %s", delRec.Code, delRec.Body.String())
+	}
+	afterList := doJSON(t, h, http.MethodGet, "/api/v1/addresses", token, nil)
+	var afterResp struct {
+		Items []models.UserAddress `json:"items"`
+	}
+	_ = json.Unmarshal(afterList.Body.Bytes(), &afterResp)
+	if len(afterResp.Items) != 1 || afterResp.Items[0].ID != firstID || !afterResp.Items[0].IsDefault {
+		t.Fatalf("expected firstID promoted back to default, got %+v", afterResp.Items)
 	}
 }

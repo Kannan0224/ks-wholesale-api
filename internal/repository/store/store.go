@@ -16,6 +16,7 @@ import (
 type snapshot struct {
 	Categories []models.Category            `json:"categories"`
 	Users      []models.User                `json:"users"`
+	Addresses  []models.UserAddress         `json:"addresses"`
 	Products   []models.Product             `json:"products"`
 	Orders     []models.Order               `json:"orders"`
 	Merchants  []models.Merchant            `json:"merchants"`
@@ -30,6 +31,7 @@ type DataStore struct {
 
 	categories []models.Category
 	users      []models.User
+	addresses  []models.UserAddress
 	products   []models.Product
 	orders     []models.Order
 	merchants  []models.Merchant
@@ -61,6 +63,7 @@ func (ds *DataStore) loadFromDisk() error {
 	}
 	ds.categories = snap.Categories
 	ds.users = snap.Users
+	ds.addresses = snap.Addresses
 	ds.products = snap.Products
 	ds.orders = snap.Orders
 	ds.merchants = snap.Merchants
@@ -79,6 +82,7 @@ func (ds *DataStore) saveToDiskLocked() error {
 	snap := snapshot{
 		Categories: ds.categories,
 		Users:      ds.users,
+		Addresses:  ds.addresses,
 		Products:   ds.products,
 		Orders:     ds.orders,
 		Merchants:  ds.merchants,

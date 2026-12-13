@@ -12,7 +12,6 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"ks-wholesale-api/internal/repository"
-	"ks-wholesale-api/migrations"
 )
 
 const (
@@ -50,12 +49,12 @@ func Connect(databaseURL string) (*pgxpool.Pool, error) {
 	return pool, nil
 }
 
-// EnsureSchema executes the idempotent embedded SQL DDL migrations.
+// EnsureSchema executes the idempotent internal SQL DDL statements.
 func EnsureSchema(ctx context.Context, pool *pgxpool.Pool) error {
-	if _, err := pool.Exec(ctx, migrations.InitSchemaSQL); err != nil {
+	if _, err := pool.Exec(ctx, initSchemaSQL); err != nil {
 		return err
 	}
-	_, err := pool.Exec(ctx, migrations.UserAddressesSQL)
+	_, err := pool.Exec(ctx, userAddressesSQL)
 	return err
 }
 

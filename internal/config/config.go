@@ -53,7 +53,7 @@ func Load() Config {
 
 	defaultCORS := "http://localhost:4200"
 	if env == "production" {
-		defaultCORS = ""
+		defaultCORS = "https://ks-wholesale-app.kannan-a0224.workers.dev"
 	}
 
 	dbURL := getEnv("DATABASE_URL", "")

@@ -315,7 +315,7 @@ func TestProductionOTPAndCORSBehavior(t *testing.T) {
 	cfg := config.Config{
 		Env:        "production",
 		JWTSecret:  "0123456789abcdef0123456789abcdef",
-		CORSOrigin: "https://shop.kswholesale.in",
+		CORSOrigin: "https://shop.kswholesale.in,https://ks-wholesale-app.kannan-a0224.workers.dev",
 		StoreType:  "memory",
 	}
 	if err := cfg.ValidateForServer(); err != nil {
@@ -357,13 +357,15 @@ func TestProductionOTPAndCORSBehavior(t *testing.T) {
 		t.Fatalf("expected empty Access-Control-Allow-Origin for untrusted origin, got %q", acao)
 	}
 
-	// CORS allows configured origin with Vary: Origin.
-	req2 := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
-	req2.Header.Set("Origin", "https://shop.kswholesale.in")
-	rec2 := httptest.NewRecorder()
-	h.ServeHTTP(rec2, req2)
-	if acao := rec2.Header().Get("Access-Control-Allow-Origin"); acao != "https://shop.kswholesale.in" {
-		t.Fatalf("expected allowlisted origin, got %q", acao)
+	// CORS allows configured origins (including workers.dev) with Vary: Origin.
+	for _, allowed := range []string{"https://shop.kswholesale.in", "https://ks-wholesale-app.kannan-a0224.workers.dev"} {
+		req2 := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+		req2.Header.Set("Origin", allowed)
+		rec2 := httptest.NewRecorder()
+		h.ServeHTTP(rec2, req2)
+		if acao := rec2.Header().Get("Access-Control-Allow-Origin"); acao != allowed {
+			t.Fatalf("expected allowlisted origin %q, got %q", allowed, acao)
+		}
 	}
 }
 

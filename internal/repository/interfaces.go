@@ -60,8 +60,10 @@ type UserRepository interface {
 	List(search string) ([]models.User, error)
 	FindByID(id string) (models.User, error)
 	FindByPhone(phone string) (models.User, error)
+	FindByEmail(email string) (models.User, error)
 	Create(user models.User) (models.User, error)
 	Update(user models.User) (models.User, error)
+	UpdatePassword(userID, passwordHash string) error
 	SaveOTP(phone, code string, expiresAt time.Time) error
 	GetOTP(phone string) (OTPRecord, error)
 	ClaimOTPAttempt(phone string, maxAttempts int) (OTPRecord, error)

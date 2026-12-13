@@ -8,6 +8,7 @@ import (
 	"ks-wholesale-api/internal/auth"
 	"ks-wholesale-api/internal/config"
 	"ks-wholesale-api/internal/handlers"
+	"ks-wholesale-api/internal/mailer"
 	"ks-wholesale-api/internal/middleware"
 	"ks-wholesale-api/internal/repository"
 )
@@ -16,6 +17,12 @@ const defaultMaxJSONBodyBytes int64 = 1 << 20 // 1 MB
 
 // New constructs the configured Gin engine with middleware, JWT auth, rate limiting, and all API routes.
 func New(cfg config.Config, repos repository.Repositories) *gin.Engine {
+	mailSender := mailer.NewSMTPMailer(cfg.SMTPHost, cfg.SMTPPort, cfg.SMTPUser, cfg.SMTPPass, cfg.SMTPFrom, cfg.Env)
+	return NewWithMailer(cfg, repos, mailSender)
+}
+
+// NewWithMailer constructs the Gin engine using a custom mailer.Sender (used in tests).
+func NewWithMailer(cfg config.Config, repos repository.Repositories, mailSender mailer.Sender) *gin.Engine {
 	if cfg.Env == "production" {
 		gin.SetMode(gin.ReleaseMode)
 	}
@@ -31,7 +38,7 @@ func New(cfg config.Config, repos repository.Repositories) *gin.Engine {
 
 	jwtMgr := auth.NewJWTManager(cfg.JWTSecret, cfg.JWTTTL)
 
-	authHandler := handlers.NewAuthHandler(repos.Users, repos.Merchants, repos.Addresses, jwtMgr, cfg.Env)
+	authHandler := handlers.NewAuthHandler(repos.Users, repos.Merchants, repos.Addresses, mailSender, jwtMgr, cfg.Env)
 	productHandler := handlers.NewProductHandler(repos.Products, repos.Categories, repos.Offers, cfg.UploadDir)
 	orderHandler := handlers.NewOrderHandler(repos.Orders, repos.Products, repos.Users, repos.Merchants, repos.Offers, repos.Addresses)
 	merchantHandler := handlers.NewMerchantHandler(repos.Merchants, repos.Users)
@@ -73,6 +80,8 @@ func New(cfg config.Config, repos repository.Repositories) *gin.Engine {
 			authGroup.POST("/send-otp", otpSendLimiter.LimitByIP(cfg.Env), authHandler.SendOTP)
 			authGroup.POST("/signup", authVerifyLimiter.LimitByIP(cfg.Env), authHandler.Signup)
 			authGroup.POST("/login", authVerifyLimiter.LimitByIP(cfg.Env), authHandler.Login)
+			authGroup.POST("/login-password", authVerifyLimiter.LimitByIP(cfg.Env), authHandler.LoginWithPassword)
+			authGroup.POST("/reset-password", authVerifyLimiter.LimitByIP(cfg.Env), authHandler.ResetPassword)
 		}
 
 		// Public catalog endpoints (OptionalAuth resolves persona/merchant special pricing when signed in)
@@ -86,6 +95,7 @@ func New(cfg config.Config, repos repository.Repositories) *gin.Engine {
 		{
 			authed.GET("/auth/me", authHandler.Me)
 			authed.PATCH("/auth/me", authHandler.UpdateMe)
+			authed.PATCH("/auth/password", authHandler.ChangePassword)
 			authed.GET("/merchant/profile", merchantHandler.MyProfile)
 
 			authed.GET("/addresses", addressHandler.ListMyAddresses)

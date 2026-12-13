@@ -25,7 +25,7 @@ func scanUser(row pgx.Row) (models.User, error) {
 	var u models.User
 	var merchantID sql.NullString
 	err := row.Scan(
-		&u.ID, &u.Name, &u.Phone, &u.Email, &u.Role, &u.AccountType,
+		&u.ID, &u.Name, &u.Phone, &u.Email, &u.EmailVerified, &u.PasswordHash, &u.Role, &u.AccountType,
 		&merchantID, &u.Address, &u.City, &u.State, &u.Country, &u.Pincode,
 		&u.Language, &u.WhatsappAlerts, &u.CreatedAt,
 	)
@@ -33,10 +33,11 @@ func scanUser(row pgx.Row) (models.User, error) {
 		return models.User{}, mapErr(err)
 	}
 	u.MerchantID = fromNullStr(merchantID)
+	u.HasPassword = u.PasswordHash != ""
 	return u, nil
 }
 
-const userSelectCols = `id, name, phone, email, role, account_type, merchant_id, address, city, state, country, pincode, language, whatsapp_alerts, created_at`
+const userSelectCols = `id, name, phone, email, email_verified, password_hash, role, account_type, merchant_id, address, city, state, country, pincode, language, whatsapp_alerts, created_at`
 
 func (r *UserRepo) List(search string) ([]models.User, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
@@ -83,6 +84,17 @@ func (r *UserRepo) FindByPhone(phone string) (models.User, error) {
 	return scanUser(r.pool.QueryRow(ctx, `SELECT `+userSelectCols+` FROM users WHERE phone = $1`, phone))
 }
 
+func (r *UserRepo) FindByEmail(email string) (models.User, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+	defer cancel()
+
+	clean := strings.TrimSpace(email)
+	if clean == "" {
+		return models.User{}, repository.ErrNotFound
+	}
+	return scanUser(r.pool.QueryRow(ctx, `SELECT `+userSelectCols+` FROM users WHERE LOWER(email) = LOWER($1) AND email <> ''`, clean))
+}
+
 func (r *UserRepo) Create(user models.User) (models.User, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
 	defer cancel()
@@ -98,10 +110,10 @@ func (r *UserRepo) Create(user models.User) (models.User, error) {
 	}
 
 	_, err := r.pool.Exec(ctx, `
-		INSERT INTO users (id, name, phone, email, role, account_type, merchant_id, address, city, state, country, pincode, language, whatsapp_alerts, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+		INSERT INTO users (id, name, phone, email, email_verified, password_hash, role, account_type, merchant_id, address, city, state, country, pincode, language, whatsapp_alerts, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 	`,
-		user.ID, user.Name, user.Phone, user.Email, user.Role, user.AccountType,
+		user.ID, user.Name, user.Phone, strings.TrimSpace(user.Email), user.EmailVerified, user.PasswordHash, user.Role, user.AccountType,
 		nullableStr(user.MerchantID), user.Address, user.City, user.State, user.Country, user.Pincode,
 		user.Language, user.WhatsappAlerts, user.CreatedAt,
 	)
@@ -111,6 +123,7 @@ func (r *UserRepo) Create(user models.User) (models.User, error) {
 		}
 		return models.User{}, err
 	}
+	user.HasPassword = user.PasswordHash != ""
 	return user, nil
 }
 
@@ -135,7 +148,22 @@ func (r *UserRepo) Update(user models.User) (models.User, error) {
 	if tag.RowsAffected() == 0 {
 		return models.User{}, repository.ErrNotFound
 	}
+	user.HasPassword = user.PasswordHash != ""
 	return user, nil
+}
+
+func (r *UserRepo) UpdatePassword(userID, passwordHash string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), queryTimeout)
+	defer cancel()
+
+	tag, err := r.pool.Exec(ctx, `UPDATE users SET password_hash = $2 WHERE id = $1`, userID, passwordHash)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return repository.ErrNotFound
+	}
+	return nil
 }
 
 func (r *UserRepo) SaveOTP(phone, code string, expiresAt time.Time) error {

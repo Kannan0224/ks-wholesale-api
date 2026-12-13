@@ -14,7 +14,7 @@ import (
 	"ks-wholesale-api/internal/router"
 )
 
-func setupTestServer(t *testing.T) http.Handler {
+func setupTestServer(t *testing.T) (http.Handler, *noopMailer) {
 	t.Helper()
 	cfg := config.Config{
 		Env:        "development",
@@ -30,10 +30,10 @@ func setupTestServer(t *testing.T) http.Handler {
 	now := time.Now().UTC()
 	_ = repos.Categories.Upsert(models.Category{ID: "cat-1", Slug: "salt-sugar", Label: "Salt & Spices", SortOrder: 1})
 	_, _ = repos.Users.Create(models.User{
-		ID: "usr-admin-test", Name: "Test Admin", Phone: "9999999999", Role: models.RoleAdmin, AccountType: models.AccountTypeUser, Language: "en", CreatedAt: now,
+		ID: "usr-admin-test", Name: "Test Admin", Phone: "9999999999", Email: "admin@example.com", EmailVerified: true, Role: models.RoleAdmin, AccountType: models.AccountTypeUser, Language: "en", CreatedAt: now,
 	})
 	_, _ = repos.Users.Create(models.User{
-		ID: "usr-user-test", Name: "Test User", Phone: "9876543210", Role: models.RoleUser, AccountType: models.AccountTypeUser, Language: "en", CreatedAt: now,
+		ID: "usr-user-test", Name: "Test User", Phone: "9876543210", Email: "user@example.com", EmailVerified: true, Role: models.RoleUser, AccountType: models.AccountTypeUser, Language: "en", CreatedAt: now,
 	})
 	prod := factory.BuildProduct(factory.ProductInput{
 		NameEn: "Test Ponni Rice", Category: "Rice & Flours", PackUnit: "25kg Bag", MRP: 1450,
@@ -51,7 +51,8 @@ func setupTestServer(t *testing.T) http.Handler {
 		ItemCount: 2, Subtotal: prod.SellingPrice * 2, Total: prod.SellingPrice * 2, PaymentMode: "debt", Status: models.OrderConfirmed, MonthKey: now.Format("2006-01"), CreatedAt: now,
 	})
 
-	return router.New(cfg, repos)
+	mailMock := &noopMailer{}
+	return router.NewWithMailer(cfg, repos, mailMock), mailMock
 }
 
 func doJSON(t *testing.T, h http.Handler, method, path, token string, body any) *httptest.ResponseRecorder {
@@ -70,6 +71,18 @@ func doJSON(t *testing.T, h http.Handler, method, path, token string, body any) 
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	return rec
+}
+
+func loginWithMailOTP(t *testing.T, h http.Handler, mailer *noopMailer, phone string) string {
+	t.Helper()
+	otpRec := doJSON(t, h, http.MethodPost, "/api/v1/auth/send-otp", "", map[string]string{
+		"phone":   phone,
+		"purpose": "login",
+	})
+	if otpRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 send-otp for %s, got %d: %s", phone, otpRec.Code, otpRec.Body.String())
+	}
+	return loginAndGetToken(t, h, phone, mailer.code)
 }
 
 func loginAndGetToken(t *testing.T, h http.Handler, phone, otp string) string {
@@ -92,7 +105,7 @@ func loginAndGetToken(t *testing.T, h http.Handler, phone, otp string) string {
 }
 
 func TestGuestBrowseAndCheckoutRequiresJWT(t *testing.T) {
-	h := setupTestServer(t)
+	h, _ := setupTestServer(t)
 
 	catRec := doJSON(t, h, http.MethodGet, "/api/v1/categories", "", nil)
 	if catRec.Code != http.StatusOK {
@@ -114,24 +127,24 @@ func TestGuestBrowseAndCheckoutRequiresJWT(t *testing.T) {
 }
 
 func TestCustomerSignupAndCheckoutFlow(t *testing.T) {
-	h := setupTestServer(t)
+	h, mailMock := setupTestServer(t)
 
 	otpRec := doJSON(t, h, http.MethodPost, "/api/v1/auth/send-otp", "", map[string]string{
-		"phone": "9812345678",
+		"phone":   "9812345678",
+		"email":   "kavitha@gmail.com",
+		"purpose": "signup",
 	})
 	if otpRec.Code != http.StatusOK {
 		t.Fatalf("send-otp failed: %d %s", otpRec.Code, otpRec.Body.String())
 	}
-	var otpResp struct {
-		DevOTP string `json:"devOtp"`
-	}
-	_ = json.Unmarshal(otpRec.Body.Bytes(), &otpResp)
 
 	signupRec := doJSON(t, h, http.MethodPost, "/api/v1/auth/signup", "", map[string]string{
-		"name":  "Kavitha S",
-		"phone": "9812345678",
-		"city":  "Coimbatore",
-		"otp":   otpResp.DevOTP,
+		"name":     "Kavitha S",
+		"phone":    "9812345678",
+		"email":    "kavitha@gmail.com",
+		"password": "Password@123",
+		"city":     "Coimbatore",
+		"otp":      mailMock.code,
 	})
 	if signupRec.Code != http.StatusCreated {
 		t.Fatalf("signup failed: %d %s", signupRec.Code, signupRec.Body.String())
@@ -160,8 +173,8 @@ func TestCustomerSignupAndCheckoutFlow(t *testing.T) {
 }
 
 func TestAdminProductMonthlyOrdersAndMerchantDebt(t *testing.T) {
-	h := setupTestServer(t)
-	adminToken := loginAndGetToken(t, h, "9999999999", "999999")
+	h, mailMock := setupTestServer(t)
+	adminToken := loginWithMailOTP(t, h, mailMock, "9999999999")
 
 	prodRec := doJSON(t, h, http.MethodPost, "/api/v1/admin/products", adminToken, map[string]any{
 		"nameEn":        "Organic Jaggery Powder",
@@ -258,21 +271,38 @@ func TestSecurityValidationAndInventoryBypassPrevention(t *testing.T) {
 		t.Fatalf("expected production config with wildcard CORS to fail validation")
 	}
 
+	// 1b. Production config must also require explicit CORS_ORIGIN.
+	noCORSProd := config.Config{
+		Env:       "production",
+		JWTSecret: "0123456789abcdef0123456789abcdef",
+		StoreType: "memory",
+	}
+	if err := noCORSProd.ValidateForServer(); err == nil {
+		t.Fatalf("expected production config without CORS_ORIGIN to fail validation")
+	}
+
 	// 2. RedactURI masks credentials.
-	redacted := config.RedactURI("postgresql://adminuser:supersecret@ep-demo.neon.tech/neondb?sslmode=require")
+	redacted := config.RedactURI("postgresql://adminuser:supersecret@ep-demo.example.com/neondb?sslmode=require")
 	if bytes.Contains([]byte(redacted), []byte("supersecret")) {
 		t.Fatalf("RedactURI leaked password: %s", redacted)
 	}
 
 	// 3. Duplicate productId in same order must not bypass stock limit or drive negative stock.
-	h := setupTestServer(t)
-	otpRec := doJSON(t, h, http.MethodPost, "/api/v1/auth/send-otp", "", map[string]string{"phone": "9811112222"})
-	var otpResp struct {
-		DevOTP string `json:"devOtp"`
+	h, mailMock := setupTestServer(t)
+	otpRec := doJSON(t, h, http.MethodPost, "/api/v1/auth/send-otp", "", map[string]string{
+		"phone":   "9811112222",
+		"email":   "buyer9811@gmail.com",
+		"purpose": "signup",
+	})
+	if otpRec.Code != http.StatusOK {
+		t.Fatalf("send-otp failed: %d %s", otpRec.Code, otpRec.Body.String())
 	}
-	_ = json.Unmarshal(otpRec.Body.Bytes(), &otpResp)
 	signupRec := doJSON(t, h, http.MethodPost, "/api/v1/auth/signup", "", map[string]string{
-		"name": "Buyer", "phone": "9811112222", "otp": otpResp.DevOTP,
+		"name":     "Buyer",
+		"phone":    "9811112222",
+		"email":    "buyer9811@gmail.com",
+		"password": "Password@123",
+		"otp":      mailMock.code,
 	})
 	var signupResp struct {
 		Token string `json:"token"`
@@ -301,7 +331,7 @@ func TestSecurityValidationAndInventoryBypassPrevention(t *testing.T) {
 	}
 
 	// 4. Reject unsafe imageUrl schemes (XSS vector).
-	adminToken := loginAndGetToken(t, h, "9999999999", "999999")
+	adminToken := loginWithMailOTP(t, h, mailMock, "9999999999")
 	badProdRec := doJSON(t, h, http.MethodPost, "/api/v1/admin/products", adminToken, map[string]any{
 		"nameEn": "XSS Test", "category": "Salt & Spices", "packUnit": "1kg",
 		"mrp": 100, "imageUrl": "javascript:alert(1)", "stockQty": 10,
@@ -311,11 +341,22 @@ func TestSecurityValidationAndInventoryBypassPrevention(t *testing.T) {
 	}
 }
 
+type noopMailer struct {
+	sentTo string
+	code   string
+}
+
+func (m *noopMailer) SendOTP(toEmail, code, _ string) error {
+	m.sentTo = toEmail
+	m.code = code
+	return nil
+}
+
 func TestProductionOTPAndCORSBehavior(t *testing.T) {
 	cfg := config.Config{
 		Env:        "production",
 		JWTSecret:  "0123456789abcdef0123456789abcdef",
-		CORSOrigin: "https://shop.kswholesale.in,https://ks-wholesale-app.kannan-a0224.workers.dev",
+		CORSOrigin: "https://shop.kswholesale.in,https://app.example.com",
 		StoreType:  "memory",
 	}
 	if err := cfg.ValidateForServer(); err != nil {
@@ -326,9 +367,10 @@ func TestProductionOTPAndCORSBehavior(t *testing.T) {
 		t.Fatalf("create repos: %v", err)
 	}
 	_, _ = repos.Users.Create(models.User{
-		ID: "usr-admin-prod", Name: "Admin", Phone: "9999999999", Role: models.RoleAdmin, AccountType: models.AccountTypeUser, Language: "en",
+		ID: "usr-admin-prod", Name: "Admin", Phone: "9999999999", Email: "admin@kswholesale.in", Role: models.RoleAdmin, AccountType: models.AccountTypeUser, Language: "en",
 	})
-	h := router.New(cfg, repos)
+	mailMock := &noopMailer{}
+	h := router.NewWithMailer(cfg, repos, mailMock)
 
 	// In production, send-otp must NOT expose devOtp.
 	otpRec := doJSON(t, h, http.MethodPost, "/api/v1/auth/send-otp", "", map[string]string{"phone": "9999999999"})
@@ -337,6 +379,9 @@ func TestProductionOTPAndCORSBehavior(t *testing.T) {
 	}
 	if bytes.Contains(otpRec.Body.Bytes(), []byte("devOtp")) {
 		t.Fatalf("production send-otp leaked devOtp: %s", otpRec.Body.String())
+	}
+	if mailMock.sentTo != "admin@kswholesale.in" || len(mailMock.code) != 6 {
+		t.Fatalf("expected OTP emailed to admin@kswholesale.in, got %+v", mailMock)
 	}
 
 	// In production, hardcoded dev OTP 999999 must NOT authenticate.
@@ -357,8 +402,8 @@ func TestProductionOTPAndCORSBehavior(t *testing.T) {
 		t.Fatalf("expected empty Access-Control-Allow-Origin for untrusted origin, got %q", acao)
 	}
 
-	// CORS allows configured origins (including workers.dev) with Vary: Origin.
-	for _, allowed := range []string{"https://shop.kswholesale.in", "https://ks-wholesale-app.kannan-a0224.workers.dev"} {
+	// CORS allows configured origins with Vary: Origin.
+	for _, allowed := range []string{"https://shop.kswholesale.in", "https://app.example.com"} {
 		req2 := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
 		req2.Header.Set("Origin", allowed)
 		rec2 := httptest.NewRecorder()
@@ -370,12 +415,12 @@ func TestProductionOTPAndCORSBehavior(t *testing.T) {
 }
 
 func TestMerchantPersonaAndScopedSpecialOffers(t *testing.T) {
-	h := setupTestServer(t)
-	adminToken := loginAndGetToken(t, h, "9999999999", "999999")
+	h, mailMock := setupTestServer(t)
+	adminToken := loginWithMailOTP(t, h, mailMock, "9999999999")
 
 	// 1. Admin creates two merchants; login user accounts are auto-provisioned.
 	m1Rec := doJSON(t, h, http.MethodPost, "/api/v1/admin/merchants", adminToken, map[string]any{
-		"businessName": "Kaveri Mart", "ownerName": "Kaveri", "phone": "9876502233",
+		"businessName": "Kaveri Mart", "ownerName": "Kaveri", "phone": "9876502233", "email": "kaveri@example.com",
 		"city": "Madurai", "creditLimit": 10000, "openingDebt": 2000,
 	})
 	if m1Rec.Code != http.StatusCreated {
@@ -387,7 +432,7 @@ func TestMerchantPersonaAndScopedSpecialOffers(t *testing.T) {
 	_ = json.Unmarshal(m1Rec.Body.Bytes(), &m1Resp)
 
 	m2Rec := doJSON(t, h, http.MethodPost, "/api/v1/admin/merchants", adminToken, map[string]any{
-		"businessName": "Chola Stores", "ownerName": "Chola", "phone": "9876504455",
+		"businessName": "Chola Stores", "ownerName": "Chola", "phone": "9876504455", "email": "chola@example.com",
 		"city": "Trichy", "creditLimit": 10000, "openingDebt": 0,
 	})
 	if m2Rec.Code != http.StatusCreated {
@@ -422,10 +467,7 @@ func TestMerchantPersonaAndScopedSpecialOffers(t *testing.T) {
 	}
 
 	// 4. Merchant 1 logs in via OTP and sees specific_merchant rate (1050) + Cache-Control private.
-	otp1 := doJSON(t, h, http.MethodPost, "/api/v1/auth/send-otp", "", map[string]string{"phone": "9876502233"})
-	var o1 struct{ DevOTP string `json:"devOtp"` }
-	_ = json.Unmarshal(otp1.Body.Bytes(), &o1)
-	m1Token := loginAndGetToken(t, h, "9876502233", o1.DevOTP)
+	m1Token := loginWithMailOTP(t, h, mailMock, "9876502233")
 
 	m1Prod := doJSON(t, h, http.MethodGet, "/api/v1/products/prod-001", m1Token, nil)
 	if cc := m1Prod.Header().Get("Cache-Control"); cc != "private, no-store" {
@@ -440,10 +482,7 @@ func TestMerchantPersonaAndScopedSpecialOffers(t *testing.T) {
 	}
 
 	// 5. Merchant 2 logs in via OTP and sees global_merchant rate (1160).
-	otp2 := doJSON(t, h, http.MethodPost, "/api/v1/auth/send-otp", "", map[string]string{"phone": "9876504455"})
-	var o2 struct{ DevOTP string `json:"devOtp"` }
-	_ = json.Unmarshal(otp2.Body.Bytes(), &o2)
-	m2Token := loginAndGetToken(t, h, "9876504455", o2.DevOTP)
+	m2Token := loginWithMailOTP(t, h, mailMock, "9876504455")
 
 	m2Prod := doJSON(t, h, http.MethodGet, "/api/v1/products/prod-001", m2Token, nil)
 	var m2ProdResp struct {
@@ -455,7 +494,7 @@ func TestMerchantPersonaAndScopedSpecialOffers(t *testing.T) {
 	}
 
 	// 6. Standard user cannot use debt paymentMode or access /merchant/profile.
-	userToken := loginAndGetToken(t, h, "9876543210", "123456")
+	userToken := loginWithMailOTP(t, h, mailMock, "9876543210")
 	profForbid := doJSON(t, h, http.MethodGet, "/api/v1/merchant/profile", userToken, nil)
 	if profForbid.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for user hitting /merchant/profile, got %d", profForbid.Code)
@@ -499,23 +538,28 @@ func TestMerchantPersonaAndScopedSpecialOffers(t *testing.T) {
 }
 
 func TestMultiAddressLifecycle(t *testing.T) {
-	h := setupTestServer(t)
+	h, mailMock := setupTestServer(t)
 
-	otpRec := doJSON(t, h, http.MethodPost, "/api/v1/auth/send-otp", "", map[string]string{"phone": "9822223333"})
-	var otpResp struct {
-		DevOTP string `json:"devOtp"`
+	otpRec := doJSON(t, h, http.MethodPost, "/api/v1/auth/send-otp", "", map[string]string{
+		"phone":   "9822223333",
+		"email":   "karthik@gmail.com",
+		"purpose": "signup",
+	})
+	if otpRec.Code != http.StatusOK {
+		t.Fatalf("send-otp failed: %d %s", otpRec.Code, otpRec.Body.String())
 	}
-	_ = json.Unmarshal(otpRec.Body.Bytes(), &otpResp)
 
 	signupRec := doJSON(t, h, http.MethodPost, "/api/v1/auth/signup", "", map[string]string{
-		"name":    "Karthik Raja",
-		"phone":   "9822223333",
-		"address": "12 Gandhi Road",
-		"city":    "Madurai",
-		"state":   "Tamil Nadu",
-		"country": "India",
-		"pincode": "625001",
-		"otp":     otpResp.DevOTP,
+		"name":     "Karthik Raja",
+		"phone":    "9822223333",
+		"email":    "karthik@gmail.com",
+		"password": "Password@123",
+		"address":  "12 Gandhi Road",
+		"city":     "Madurai",
+		"state":    "Tamil Nadu",
+		"country":  "India",
+		"pincode":  "625001",
+		"otp":      mailMock.code,
 	})
 	if signupRec.Code != http.StatusCreated {
 		t.Fatalf("signup failed: %d %s", signupRec.Code, signupRec.Body.String())
@@ -604,5 +648,129 @@ func TestMultiAddressLifecycle(t *testing.T) {
 	_ = json.Unmarshal(afterList.Body.Bytes(), &afterResp)
 	if len(afterResp.Items) != 1 || afterResp.Items[0].ID != firstID || !afterResp.Items[0].IsDefault {
 		t.Fatalf("expected firstID promoted back to default, got %+v", afterResp.Items)
+	}
+}
+
+func TestGmailOTPAndPasswordAuthFlow(t *testing.T) {
+	h, mailMock := setupTestServer(t)
+
+	// 1. Signup OTP sent to explicit Gmail address (OTP is never echoed in HTTP JSON).
+	otpRec := doJSON(t, h, http.MethodPost, "/api/v1/auth/send-otp", "", map[string]string{
+		"phone":   "9855556666",
+		"email":   "sundar.ks@gmail.com",
+		"purpose": "signup",
+	})
+	if otpRec.Code != http.StatusOK {
+		t.Fatalf("signup send-otp failed: %d %s", otpRec.Code, otpRec.Body.String())
+	}
+	if bytes.Contains(otpRec.Body.Bytes(), []byte("devOtp")) {
+		t.Fatalf("send-otp must never expose devOtp: %s", otpRec.Body.String())
+	}
+	var otpResp struct {
+		MaskedEmail string `json:"maskedEmail"`
+		Delivery    string `json:"delivery"`
+	}
+	_ = json.Unmarshal(otpRec.Body.Bytes(), &otpResp)
+	if otpResp.Delivery != "email" || otpResp.MaskedEmail != "su***@gmail.com" {
+		t.Fatalf("expected masked email delivery response, got %+v", otpResp)
+	}
+
+	// 2. Complete signup with password.
+	signupRec := doJSON(t, h, http.MethodPost, "/api/v1/auth/signup", "", map[string]string{
+		"name":     "Sundar M",
+		"phone":    "9855556666",
+		"email":    "sundar.ks@gmail.com",
+		"password": "StrongPass@99",
+		"city":     "Madurai",
+		"pincode":  "625001",
+		"otp":      mailMock.code,
+	})
+	if signupRec.Code != http.StatusCreated {
+		t.Fatalf("signup failed: %d %s", signupRec.Code, signupRec.Body.String())
+	}
+	var signupResp struct {
+		User  models.User `json:"user"`
+		Token string      `json:"token"`
+	}
+	_ = json.Unmarshal(signupRec.Body.Bytes(), &signupResp)
+	if !signupResp.User.EmailVerified || !signupResp.User.HasPassword {
+		t.Fatalf("expected emailVerified and hasPassword true, got %+v", signupResp.User)
+	}
+
+	// 3. Password login works by phone or Gmail, rejects wrong password.
+	badLogin := doJSON(t, h, http.MethodPost, "/api/v1/auth/login-password", "", map[string]string{
+		"identifier": "sundar.ks@gmail.com",
+		"password":   "WrongPass1",
+	})
+	if badLogin.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for wrong password, got %d", badLogin.Code)
+	}
+
+	goodPhoneLogin := doJSON(t, h, http.MethodPost, "/api/v1/auth/login-password", "", map[string]string{
+		"identifier": "9855556666",
+		"password":   "StrongPass@99",
+	})
+	if goodPhoneLogin.Code != http.StatusOK {
+		t.Fatalf("expected 200 for phone+password login, got %d %s", goodPhoneLogin.Code, goodPhoneLogin.Body.String())
+	}
+
+	// 4. Login OTP uses ONLY phone number and derives registered Gmail from DB.
+	loginOTPSend := doJSON(t, h, http.MethodPost, "/api/v1/auth/send-otp", "", map[string]string{
+		"phone":   "9855556666",
+		"purpose": "login",
+	})
+	if loginOTPSend.Code != http.StatusOK {
+		t.Fatalf("login send-otp failed: %d %s", loginOTPSend.Code, loginOTPSend.Body.String())
+	}
+	var loginOTPResp struct {
+		MaskedEmail string `json:"maskedEmail"`
+	}
+	_ = json.Unmarshal(loginOTPSend.Body.Bytes(), &loginOTPResp)
+	if loginOTPResp.MaskedEmail != "su***@gmail.com" {
+		t.Fatalf("expected derived maskedEmail su***@gmail.com, got %q", loginOTPResp.MaskedEmail)
+	}
+	otpLogin := doJSON(t, h, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
+		"phone": "9855556666",
+		"otp":   mailMock.code,
+	})
+	if otpLogin.Code != http.StatusOK {
+		t.Fatalf("otp login failed: %d %s", otpLogin.Code, otpLogin.Body.String())
+	}
+
+	// 5. Forgot password flow derives Gmail from phone, resets password, and authenticates new password.
+	resetSend := doJSON(t, h, http.MethodPost, "/api/v1/auth/send-otp", "", map[string]string{
+		"phone":   "9855556666",
+		"purpose": "reset",
+	})
+	if resetSend.Code != http.StatusOK {
+		t.Fatalf("reset send-otp failed: %d %s", resetSend.Code, resetSend.Body.String())
+	}
+	resetRec := doJSON(t, h, http.MethodPost, "/api/v1/auth/reset-password", "", map[string]string{
+		"phone":       "9855556666",
+		"otp":         mailMock.code,
+		"newPassword": "ResetPass@2026",
+	})
+	if resetRec.Code != http.StatusOK {
+		t.Fatalf("reset password failed: %d %s", resetRec.Code, resetRec.Body.String())
+	}
+	loginNewPw := doJSON(t, h, http.MethodPost, "/api/v1/auth/login-password", "", map[string]string{
+		"identifier": "sundar.ks@gmail.com",
+		"password":   "ResetPass@2026",
+	})
+	if loginNewPw.Code != http.StatusOK {
+		t.Fatalf("login with reset password failed: %d %s", loginNewPw.Code, loginNewPw.Body.String())
+	}
+	var pwResp struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(loginNewPw.Body.Bytes(), &pwResp)
+
+	// 6. Authenticated password change.
+	chgRec := doJSON(t, h, http.MethodPatch, "/api/v1/auth/password", pwResp.Token, map[string]string{
+		"currentPassword": "ResetPass@2026",
+		"newPassword":     "FinalPass@2026",
+	})
+	if chgRec.Code != http.StatusOK {
+		t.Fatalf("change password failed: %d %s", chgRec.Code, chgRec.Body.String())
 	}
 }

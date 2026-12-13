@@ -35,6 +35,7 @@ type createMerchantRequest struct {
 	BusinessName string  `json:"businessName" binding:"required,min=2,max=100"`
 	OwnerName    string  `json:"ownerName" binding:"required,min=2,max=80"`
 	Phone        string  `json:"phone" binding:"required"`
+	Email        string  `json:"email" binding:"max=120"`
 	City         string  `json:"city" binding:"required"`
 	CreditLimit  float64 `json:"creditLimit" binding:"gte=0"`
 	OpeningDebt  float64 `json:"openingDebt" binding:"gte=0"`
@@ -53,6 +54,16 @@ func (h *MerchantHandler) Create(c *gin.Context) {
 	if !phoneRegex.MatchString(phone) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "enter a valid 10-digit mobile number"})
 		return
+	}
+
+	var merchantEmail string
+	if strings.TrimSpace(req.Email) != "" {
+		parsed, ok := normalizeAndValidateEmail(req.Email)
+		if !ok {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "enter a valid email address"})
+			return
+		}
+		merchantEmail = parsed
 	}
 
 	var existingUser *models.User
@@ -97,11 +108,17 @@ func (h *MerchantHandler) Create(c *gin.Context) {
 		if existingUser != nil {
 			existingUser.AccountType = models.AccountTypeMerchant
 			existingUser.MerchantID = created.ID
+			if merchantEmail != "" && strings.TrimSpace(existingUser.Email) == "" {
+				existingUser.Email = merchantEmail
+				existingUser.EmailVerified = true
+			}
 			_, _ = h.users.Update(*existingUser)
 		} else {
 			_, _ = h.users.Create(models.User{
 				Name:           created.OwnerName,
 				Phone:          created.Phone,
+				Email:          merchantEmail,
+				EmailVerified:  merchantEmail != "",
 				Role:           models.RoleUser,
 				AccountType:    models.AccountTypeMerchant,
 				MerchantID:     created.ID,

@@ -81,6 +81,7 @@ func (r *UserRepo) FindByID(id string) (models.User, error) {
 	defer r.ds.mu.RUnlock()
 	for _, u := range r.ds.users {
 		if u.ID == id {
+			u.HasPassword = u.PasswordHash != ""
 			return u, nil
 		}
 	}
@@ -92,6 +93,23 @@ func (r *UserRepo) FindByPhone(phone string) (models.User, error) {
 	defer r.ds.mu.RUnlock()
 	for _, u := range r.ds.users {
 		if u.Phone == phone {
+			u.HasPassword = u.PasswordHash != ""
+			return u, nil
+		}
+	}
+	return models.User{}, repository.ErrNotFound
+}
+
+func (r *UserRepo) FindByEmail(email string) (models.User, error) {
+	r.ds.mu.RLock()
+	defer r.ds.mu.RUnlock()
+	clean := strings.TrimSpace(email)
+	if clean == "" {
+		return models.User{}, repository.ErrNotFound
+	}
+	for _, u := range r.ds.users {
+		if u.Email != "" && strings.EqualFold(u.Email, clean) {
+			u.HasPassword = u.PasswordHash != ""
 			return u, nil
 		}
 	}
@@ -101,8 +119,9 @@ func (r *UserRepo) FindByPhone(phone string) (models.User, error) {
 func (r *UserRepo) Create(user models.User) (models.User, error) {
 	r.ds.mu.Lock()
 	defer r.ds.mu.Unlock()
+	user.Email = strings.TrimSpace(user.Email)
 	for _, u := range r.ds.users {
-		if u.Phone == user.Phone {
+		if u.Phone == user.Phone || (user.Email != "" && u.Email != "" && strings.EqualFold(u.Email, user.Email)) {
 			return models.User{}, repository.ErrAlreadyExists
 		}
 	}
@@ -112,6 +131,7 @@ func (r *UserRepo) Create(user models.User) (models.User, error) {
 	if user.CreatedAt.IsZero() {
 		user.CreatedAt = time.Now().UTC()
 	}
+	user.HasPassword = user.PasswordHash != ""
 	r.ds.users = append(r.ds.users, user)
 	_ = r.ds.saveToDiskLocked()
 	return user, nil
@@ -122,12 +142,27 @@ func (r *UserRepo) Update(user models.User) (models.User, error) {
 	defer r.ds.mu.Unlock()
 	for i, u := range r.ds.users {
 		if u.ID == user.ID {
+			user.HasPassword = user.PasswordHash != ""
 			r.ds.users[i] = user
 			_ = r.ds.saveToDiskLocked()
 			return user, nil
 		}
 	}
 	return models.User{}, repository.ErrNotFound
+}
+
+func (r *UserRepo) UpdatePassword(userID, passwordHash string) error {
+	r.ds.mu.Lock()
+	defer r.ds.mu.Unlock()
+	for i, u := range r.ds.users {
+		if u.ID == userID {
+			r.ds.users[i].PasswordHash = passwordHash
+			r.ds.users[i].HasPassword = passwordHash != ""
+			_ = r.ds.saveToDiskLocked()
+			return nil
+		}
+	}
+	return repository.ErrNotFound
 }
 
 func (r *UserRepo) SaveOTP(phone, code string, expiresAt time.Time) error {

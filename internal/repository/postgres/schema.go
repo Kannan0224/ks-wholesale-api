@@ -39,9 +39,14 @@ CREATE TABLE IF NOT EXISTS users (
     pincode         TEXT NOT NULL DEFAULT '',
     language        TEXT NOT NULL DEFAULT 'en',
     whatsapp_alerts BOOLEAN NOT NULL DEFAULT TRUE,
+    password_hash   TEXT NOT NULL DEFAULT '',
+    email_verified  BOOLEAN NOT NULL DEFAULT FALSE,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE INDEX IF NOT EXISTS idx_users_created_at ON users (created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email_lower ON users (LOWER(email)) WHERE email <> '';
 
 CREATE TABLE IF NOT EXISTS otp_codes (
     phone      TEXT PRIMARY KEY,

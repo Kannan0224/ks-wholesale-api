@@ -26,7 +26,6 @@ COPY --from=builder --chown=65532:65532 /out/uploads /app/uploads
 ENV PORT=8080 \
     APP_ENV=production \
     STORE_TYPE=postgres \
-    CORS_ORIGIN=https://ks-wholesale-app.kannan-a0224.workers.dev \
     UPLOAD_DIR=/app/uploads
 
 USER 65532:65532

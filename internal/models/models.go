@@ -32,6 +32,9 @@ type User struct {
 	Name           string      `json:"name"`
 	Phone          string      `json:"phone"`
 	Email          string      `json:"email,omitempty"`
+	EmailVerified  bool        `json:"emailVerified"`
+	HasPassword    bool        `json:"hasPassword"`
+	PasswordHash   string      `json:"-"`
 	Role           UserRole    `json:"role"`
 	AccountType    AccountType `json:"accountType"`
 	MerchantID     string      `json:"merchantId,omitempty"`

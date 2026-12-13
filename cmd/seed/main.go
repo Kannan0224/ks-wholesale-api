@@ -4,8 +4,11 @@ import (
 	"context"
 	"flag"
 	"log"
+	"os"
+	"strings"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
 	"ks-wholesale-api/internal/config"
 	"ks-wholesale-api/internal/factory"
 	"ks-wholesale-api/internal/models"
@@ -102,27 +105,39 @@ func main() {
 		}
 	}
 
+	seedPassword := strings.TrimSpace(os.Getenv("SEED_DEFAULT_PASSWORD"))
+	if len(seedPassword) < 8 {
+		log.Fatal("SEED_DEFAULT_PASSWORD (min 8 chars) must be set via environment or .env.* before running seed")
+	}
+	seedPwHash, err := bcrypt.GenerateFromPassword([]byte(seedPassword), bcrypt.DefaultCost)
+	if err != nil {
+		log.Fatalf("hash seed password: %v", err)
+	}
 	users := []models.User{
 		{
 			ID: "usr-user-01", Name: "Arjun Kumar", Phone: "9876543210", Email: "arjun@example.com",
+			EmailVerified: true, PasswordHash: string(seedPwHash),
 			Role: models.RoleUser, AccountType: models.AccountTypeUser,
 			Address: "42 West Masi Street", City: "Madurai", State: "Tamil Nadu", Country: "India", Pincode: "625001",
 			Language: "en", WhatsappAlerts: true, CreatedAt: now.AddDate(0, -2, 0),
 		},
 		{
 			ID: "usr-user-02", Name: "Priya Nair", Phone: "9840112233", Email: "priya@example.com",
+			EmailVerified: true, PasswordHash: string(seedPwHash),
 			Role: models.RoleUser, AccountType: models.AccountTypeUser,
 			Address: "18 Anna Nagar East", City: "Chennai", State: "Tamil Nadu", Country: "India", Pincode: "600102",
 			Language: "en", WhatsappAlerts: true, CreatedAt: now.AddDate(0, -1, -5),
 		},
 		{
 			ID: "usr-admin-01", Name: "KS Admin", Phone: "9999999999", Email: "admin@kswholesale.in",
+			EmailVerified: true, PasswordHash: string(seedPwHash),
 			Role: models.RoleAdmin, AccountType: models.AccountTypeUser,
 			Address: "14 East Market Yard", City: "Madurai", State: "Tamil Nadu", Country: "India", Pincode: "625001",
 			Language: "en", WhatsappAlerts: true, CreatedAt: now.AddDate(0, -6, 0),
 		},
 		{
 			ID: "usr-merch-01", Name: "Muruganathan K", Phone: "9876501122", Email: "murugan@example.com",
+			EmailVerified: true, PasswordHash: string(seedPwHash),
 			Role: models.RoleUser, AccountType: models.AccountTypeMerchant, MerchantID: "merch-001",
 			Address: "104 Bypass Road", City: "Madurai", State: "Tamil Nadu", Country: "India", Pincode: "625016",
 			Language: "en", WhatsappAlerts: true, CreatedAt: now.AddDate(0, -3, 0),

@@ -6,14 +6,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 )
-
-const devJWTSecret = "ks-wholesale-dev-jwt-secret-change-me"
 
 // Config holds runtime settings for the API server.
 type Config struct {
@@ -27,6 +26,11 @@ type Config struct {
 	StoreFile         string
 	DatabaseURL       string
 	DatabaseDirectURL string
+	SMTPHost          string
+	SMTPPort          string
+	SMTPUser          string
+	SMTPPass          string
+	SMTPFrom          string
 	ShutdownTimeout   time.Duration
 }
 
@@ -41,7 +45,12 @@ func Load() Config {
 	env = strings.ToLower(strings.TrimSpace(getEnv("APP_ENV", "development")))
 	secret := strings.TrimSpace(os.Getenv("JWT_SECRET"))
 	if secret == "" && env != "production" {
-		secret = devJWTSecret
+		generated, err := RandomHex(32)
+		if err != nil {
+			log.Fatalf("failed to generate ephemeral development JWT secret: %v", err)
+		}
+		log.Println("[config] JWT_SECRET not set; using ephemeral per-process secret for non-production")
+		secret = generated
 	}
 
 	ttl := 12 * time.Hour
@@ -53,7 +62,7 @@ func Load() Config {
 
 	defaultCORS := "http://localhost:4200"
 	if env == "production" {
-		defaultCORS = "https://ks-wholesale-app.kannan-a0224.workers.dev"
+		defaultCORS = ""
 	}
 
 	dbURL := getEnv("DATABASE_URL", "")
@@ -70,6 +79,11 @@ func Load() Config {
 		StoreFile:         getEnv("STORE_FILE", "data/store.json"),
 		DatabaseURL:       dbURL,
 		DatabaseDirectURL: dbDirect,
+		SMTPHost:          getEnv("SMTP_HOST", "smtp.gmail.com"),
+		SMTPPort:          getEnv("SMTP_PORT", "587"),
+		SMTPUser:          getEnv("SMTP_USER", ""),
+		SMTPPass:          getEnv("SMTP_PASS", ""),
+		SMTPFrom:          getEnv("SMTP_FROM", ""),
 		ShutdownTimeout:   10 * time.Second,
 	}
 }
@@ -80,8 +94,8 @@ func (c Config) ValidateForServer() error {
 		if len(c.JWTSecret) < 32 {
 			return errors.New("JWT_SECRET must be set to at least 32 characters in production")
 		}
-		if c.JWTSecret == devJWTSecret {
-			return errors.New("JWT_SECRET must not use the development placeholder in production")
+		if strings.TrimSpace(c.CORSOrigin) == "" {
+			return errors.New("CORS_ORIGIN must be set in production")
 		}
 		for _, origin := range strings.Split(c.CORSOrigin, ",") {
 			if strings.TrimSpace(origin) == "*" {

@@ -28,6 +28,7 @@ type Config struct {
 	DatabaseDirectURL string
 	ResendAPIKey      string
 	EmailFrom         string
+	AdminNotifyEmail  string
 	RequestTimeout    time.Duration
 	ShutdownTimeout   time.Duration
 }
@@ -73,8 +74,9 @@ func Load() Config {
 		}
 	}
 
-	resendAPIKey := getEnv("RESEND_API_KEY", getEnv("EMAIL_API_KEY", ""))
-	emailFrom := getEnv("EMAIL_FROM", getEnv("RESEND_FROM", ""))
+	resendAPIKey := getEnv("RESEND_API_KEY", "")
+	emailFrom := getEnv("EMAIL_FROM", "")
+	adminNotifyEmail := getEnv("ADMIN_NOTIFY_EMAIL", "")
 
 	return Config{
 		Port:              getEnv("PORT", "8080"),
@@ -89,6 +91,7 @@ func Load() Config {
 		DatabaseDirectURL: dbDirect,
 		ResendAPIKey:      resendAPIKey,
 		EmailFrom:         emailFrom,
+		AdminNotifyEmail:  adminNotifyEmail,
 		RequestTimeout:    reqTimeout,
 		ShutdownTimeout:   10 * time.Second,
 	}

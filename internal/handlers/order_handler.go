@@ -8,6 +8,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"ks-wholesale-api/internal/factory"
+	"ks-wholesale-api/internal/mailer"
 	"ks-wholesale-api/internal/middleware"
 	"ks-wholesale-api/internal/models"
 	"ks-wholesale-api/internal/repository"
@@ -25,6 +26,7 @@ type OrderHandler struct {
 	merchants repository.MerchantRepository
 	offers    repository.OfferRepository
 	addresses repository.AddressRepository
+	notifier  *mailer.OrderNotifier
 }
 
 func NewOrderHandler(
@@ -34,7 +36,12 @@ func NewOrderHandler(
 	merchants repository.MerchantRepository,
 	offers repository.OfferRepository,
 	addresses repository.AddressRepository,
+	notifier ...*mailer.OrderNotifier,
 ) *OrderHandler {
+	var orderNotifier *mailer.OrderNotifier
+	if len(notifier) > 0 {
+		orderNotifier = notifier[0]
+	}
 	return &OrderHandler{
 		orders:    orders,
 		products:  products,
@@ -42,6 +49,7 @@ func NewOrderHandler(
 		merchants: merchants,
 		offers:    offers,
 		addresses: addresses,
+		notifier:  orderNotifier,
 	}
 }
 
@@ -213,6 +221,9 @@ func (h *OrderHandler) PlaceUserOrder(c *gin.Context) {
 		}
 	}
 
+	if h.notifier != nil {
+		h.notifier.NotifyOrderPlaced(created)
+	}
 	c.JSON(http.StatusCreated, gin.H{"order": created})
 }
 
@@ -404,6 +415,9 @@ func (h *OrderHandler) CreateAdminOrder(c *gin.Context) {
 		}
 	}
 
+	if h.notifier != nil {
+		h.notifier.NotifyOrderPlaced(created)
+	}
 	c.JSON(http.StatusCreated, gin.H{"order": created})
 }
 

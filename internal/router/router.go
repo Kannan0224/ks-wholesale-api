@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"net/http"
 	"time"
 
@@ -15,14 +16,23 @@ import (
 
 const defaultMaxJSONBodyBytes int64 = 1 << 20 // 1 MB
 
-// New constructs the configured Gin engine with middleware, JWT auth, rate limiting, and all API routes.
 func New(cfg config.Config, repos repository.Repositories) *gin.Engine {
+	engine, _ := NewWithShutdown(cfg, repos)
+	return engine
+}
+
+func NewWithShutdown(cfg config.Config, repos repository.Repositories) (*gin.Engine, func(context.Context)) {
 	mailSender := mailer.NewResendMailer(cfg.ResendAPIKey, cfg.EmailFrom, cfg.Env)
-	return NewWithMailer(cfg, repos, mailSender)
+	orderNotifier := mailer.NewOrderNotifier(mailSender, cfg.AdminNotifyEmail)
+	return newWithDeps(cfg, repos, mailSender, orderNotifier), orderNotifier.Close
 }
 
 // NewWithMailer constructs the Gin engine using a custom mailer.Sender (used in tests).
 func NewWithMailer(cfg config.Config, repos repository.Repositories, mailSender mailer.Sender) *gin.Engine {
+	return newWithDeps(cfg, repos, mailSender, mailer.NewOrderNotifier(mailSender, cfg.AdminNotifyEmail))
+}
+
+func newWithDeps(cfg config.Config, repos repository.Repositories, mailSender mailer.Sender, orderNotifier *mailer.OrderNotifier) *gin.Engine {
 	if cfg.Env == "production" {
 		gin.SetMode(gin.ReleaseMode)
 	}
@@ -40,7 +50,7 @@ func NewWithMailer(cfg config.Config, repos repository.Repositories, mailSender 
 
 	authHandler := handlers.NewAuthHandler(repos.Users, repos.Merchants, repos.Addresses, mailSender, jwtMgr, cfg.Env)
 	productHandler := handlers.NewProductHandler(repos.Products, repos.Categories, repos.Offers, cfg.UploadDir)
-	orderHandler := handlers.NewOrderHandler(repos.Orders, repos.Products, repos.Users, repos.Merchants, repos.Offers, repos.Addresses)
+	orderHandler := handlers.NewOrderHandler(repos.Orders, repos.Products, repos.Users, repos.Merchants, repos.Offers, repos.Addresses, orderNotifier)
 	merchantHandler := handlers.NewMerchantHandler(repos.Merchants, repos.Users)
 	offerHandler := handlers.NewOfferHandler(repos.Offers, repos.Products, repos.Merchants, repos.Users)
 	addressHandler := handlers.NewAddressHandler(repos.Addresses, repos.Users)

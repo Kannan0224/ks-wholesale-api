@@ -32,7 +32,7 @@ func main() {
 		}
 	}()
 
-	engine := router.New(cfg, repos)
+	engine, drainNotifier := router.NewWithShutdown(cfg, repos)
 	srv := &http.Server{
 		Addr:              ":" + cfg.Port,
 		Handler:           engine,
@@ -60,6 +60,9 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("graceful shutdown error: %v", err)
+	}
+	if drainNotifier != nil {
+		drainNotifier(shutdownCtx)
 	}
 	log.Println("ks-wholesale-api stopped cleanly")
 }

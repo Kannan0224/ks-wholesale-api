@@ -343,13 +343,19 @@ func TestSecurityValidationAndInventoryBypassPrevention(t *testing.T) {
 }
 
 type noopMailer struct {
-	sentTo string
-	code   string
+	sentTo     string
+	code       string
+	orderCount int
 }
 
 func (m *noopMailer) SendOTP(toEmail, code, _ string) error {
 	m.sentTo = toEmail
 	m.code = code
+	return nil
+}
+
+func (m *noopMailer) SendAdminOrderAlert(_ string, _ models.Order) error {
+	m.orderCount++
 	return nil
 }
 
@@ -785,7 +791,7 @@ func TestBoundedMailerTimeoutAndRateLimiting(t *testing.T) {
 	defer slowSrv.Close()
 
 	slowMailer := mailer.NewResendMailerWithOptions(
-		"re_test_key", "KS Store <onboarding@resend.dev>", "production",
+		"re_test_key", "Jivena <onboarding@resend.dev>", "production",
 		slowSrv.URL, 80*time.Millisecond,
 	)
 

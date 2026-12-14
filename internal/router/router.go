@@ -17,7 +17,7 @@ const defaultMaxJSONBodyBytes int64 = 1 << 20 // 1 MB
 
 // New constructs the configured Gin engine with middleware, JWT auth, rate limiting, and all API routes.
 func New(cfg config.Config, repos repository.Repositories) *gin.Engine {
-	mailSender := mailer.NewSMTPMailer(cfg.SMTPHost, cfg.SMTPPort, cfg.SMTPUser, cfg.SMTPPass, cfg.SMTPFrom, cfg.Env)
+	mailSender := mailer.NewResendMailer(cfg.ResendAPIKey, cfg.EmailFrom, cfg.Env)
 	return NewWithMailer(cfg, repos, mailSender)
 }
 
@@ -47,6 +47,7 @@ func NewWithMailer(cfg config.Config, repos repository.Repositories, mailSender 
 
 	otpSendLimiter := middleware.NewRateLimiter(10, time.Minute)
 	authVerifyLimiter := middleware.NewRateLimiter(20, time.Minute)
+	writeLimiter := middleware.NewRateLimiter(60, time.Minute)
 	apiLimiter := middleware.NewRateLimiter(240, time.Minute)
 
 	// Lightweight liveness probe for container orchestrators.
@@ -59,7 +60,7 @@ func NewWithMailer(cfg config.Config, repos repository.Repositories, mailSender 
 	}
 
 	v1 := r.Group("/api/v1")
-	v1.Use(apiLimiter.LimitByIP(cfg.Env))
+	v1.Use(middleware.RequestTimeout(cfg.RequestTimeout), apiLimiter.LimitByIP(cfg.Env))
 	{
 		v1.GET("/health", func(c *gin.Context) {
 			if repos.HealthCheck != nil {
@@ -91,11 +92,11 @@ func NewWithMailer(cfg config.Config, repos repository.Repositories, mailSender 
 
 		// Authenticated user & merchant endpoints
 		authed := v1.Group("")
-		authed.Use(middleware.AuthRequired(jwtMgr), middleware.NoCache(), middleware.MaxBodyBytes(defaultMaxJSONBodyBytes))
+		authed.Use(middleware.AuthRequired(jwtMgr), writeLimiter.LimitWritesByIP(cfg.Env), middleware.NoCache(), middleware.MaxBodyBytes(defaultMaxJSONBodyBytes))
 		{
 			authed.GET("/auth/me", authHandler.Me)
 			authed.PATCH("/auth/me", authHandler.UpdateMe)
-			authed.PATCH("/auth/password", authHandler.ChangePassword)
+			authed.PATCH("/auth/password", authVerifyLimiter.LimitByIP(cfg.Env), authHandler.ChangePassword)
 			authed.GET("/merchant/profile", merchantHandler.MyProfile)
 
 			authed.GET("/addresses", addressHandler.ListMyAddresses)
@@ -111,7 +112,7 @@ func NewWithMailer(cfg config.Config, repos repository.Repositories, mailSender 
 
 		// Admin-only endpoints
 		admin := v1.Group("/admin")
-		admin.Use(middleware.AuthRequired(jwtMgr), middleware.AdminRequired(), middleware.NoCache())
+		admin.Use(middleware.AuthRequired(jwtMgr), middleware.AdminRequired(), writeLimiter.LimitWritesByIP(cfg.Env), middleware.NoCache())
 		{
 			admin.POST("/uploads", productHandler.UploadImage)
 

@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"strings"
@@ -97,6 +98,19 @@ func MaxBodyBytes(limit int64) gin.HandlerFunc {
 		if c.Request.Body != nil && limit > 0 {
 			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
 		}
+		c.Next()
+	}
+}
+
+// RequestTimeout attaches a bounded deadline to each request's context so slow dependencies fail cleanly.
+func RequestTimeout(limit time.Duration) gin.HandlerFunc {
+	if limit <= 0 {
+		limit = 15 * time.Second
+	}
+	return func(c *gin.Context) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), limit)
+		defer cancel()
+		c.Request = c.Request.WithContext(ctx)
 		c.Next()
 	}
 }

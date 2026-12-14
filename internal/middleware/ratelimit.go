@@ -1,14 +1,18 @@
 package middleware
 
 import (
+	"math"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
 )
+
+const maxRateBuckets = 10000
 
 type rateBucket struct {
 	count   int
@@ -34,15 +38,24 @@ func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
 }
 
 func (rl *RateLimiter) Allow(key string) bool {
+	allowed, _, _ := rl.AllowWithInfo(key)
+	return allowed
+}
+
+// AllowWithInfo checks whether the key may proceed and returns remaining quota and retry delay.
+func (rl *RateLimiter) AllowWithInfo(key string) (allowed bool, remaining int, retryAfter time.Duration) {
 	now := time.Now()
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
-	if now.Sub(rl.lastSweepAt) >= rl.window {
+	if now.Sub(rl.lastSweepAt) >= rl.window || len(rl.buckets) > maxRateBuckets {
 		for k, b := range rl.buckets {
 			if now.After(b.resetAt) {
 				delete(rl.buckets, k)
 			}
+		}
+		if len(rl.buckets) > maxRateBuckets {
+			clear(rl.buckets)
 		}
 		rl.lastSweepAt = now
 	}
@@ -50,28 +63,56 @@ func (rl *RateLimiter) Allow(key string) bool {
 	b, ok := rl.buckets[key]
 	if !ok || now.After(b.resetAt) {
 		rl.buckets[key] = rateBucket{count: 1, resetAt: now.Add(rl.window)}
-		return true
+		return true, max(0, rl.limit-1), 0
 	}
 	if b.count >= rl.limit {
-		return false
+		wait := time.Until(b.resetAt)
+		if wait < time.Second {
+			wait = time.Second
+		}
+		return false, 0, wait
 	}
 	b.count++
 	rl.buckets[key] = b
-	return true
+	return true, max(0, rl.limit-b.count), 0
 }
 
-// LimitByIP enforces a per-client-IP rate limit on sensitive endpoints.
+// LimitByIP enforces a per-client-IP rate limit on endpoints and sets rate-limit headers.
 func (rl *RateLimiter) LimitByIP(env string) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		ip := ExtractClientIP(c, env)
-		if !rl.Allow(ip) {
-			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
-				"error": "too many requests, please wait a moment and try again",
-			})
+		rl.enforce(c, ExtractClientIP(c, env))
+	}
+}
+
+// LimitWritesByIP enforces a stricter per-client-IP rate limit only on state-mutating HTTP methods.
+func (rl *RateLimiter) LimitWritesByIP(env string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		switch c.Request.Method {
+		case http.MethodGet, http.MethodHead, http.MethodOptions:
+			c.Next()
 			return
 		}
-		c.Next()
+		rl.enforce(c, ExtractClientIP(c, env))
 	}
+}
+
+func (rl *RateLimiter) enforce(c *gin.Context, key string) {
+	allowed, remaining, retryAfter := rl.AllowWithInfo(key)
+	c.Header("X-RateLimit-Limit", strconv.Itoa(rl.limit))
+	c.Header("X-RateLimit-Remaining", strconv.Itoa(remaining))
+	if !allowed {
+		sec := int(math.Ceil(retryAfter.Seconds()))
+		if sec < 1 {
+			sec = 1
+		}
+		c.Header("Retry-After", strconv.Itoa(sec))
+		c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+			"error":      "too many requests, please wait a moment and try again",
+			"retryAfter": sec,
+		})
+		return
+	}
+	c.Next()
 }
 
 // ExtractClientIP extracts the client IP safely behind a reverse proxy or load balancer

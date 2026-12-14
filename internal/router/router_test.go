@@ -10,6 +10,7 @@ import (
 
 	"ks-wholesale-api/internal/config"
 	"ks-wholesale-api/internal/factory"
+	"ks-wholesale-api/internal/mailer"
 	"ks-wholesale-api/internal/models"
 	"ks-wholesale-api/internal/router"
 )
@@ -772,5 +773,72 @@ func TestGmailOTPAndPasswordAuthFlow(t *testing.T) {
 	})
 	if chgRec.Code != http.StatusOK {
 		t.Fatalf("change password failed: %d %s", chgRec.Code, chgRec.Body.String())
+	}
+}
+
+func TestBoundedMailerTimeoutAndRateLimiting(t *testing.T) {
+	// 1. Simulate a slow/unresponsive Resend HTTPS API endpoint and ensure bounded timeout maps to 504.
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer slowSrv.Close()
+
+	slowMailer := mailer.NewResendMailerWithOptions(
+		"re_test_key", "KS Store <onboarding@resend.dev>", "production",
+		slowSrv.URL, 80*time.Millisecond,
+	)
+
+	cfg := config.Config{
+		Env:        "production",
+		JWTSecret:  "0123456789abcdef0123456789abcdef",
+		CORSOrigin: "https://app.example.com",
+		StoreType:  "memory",
+	}
+	repos, err := factory.NewRepositoryFactory(cfg).Create()
+	if err != nil {
+		t.Fatalf("create repos: %v", err)
+	}
+	_, _ = repos.Users.Create(models.User{
+		ID: "usr-timeout", Name: "Timeout User", Phone: "9833334444", Email: "to@example.com",
+		EmailVerified: true, Role: models.RoleUser, AccountType: models.AccountTypeUser,
+	})
+	h := router.NewWithMailer(cfg, repos, slowMailer)
+
+	start := time.Now()
+	rec := doJSON(t, h, http.MethodPost, "/api/v1/auth/send-otp", "", map[string]string{
+		"phone":   "9833334444",
+		"purpose": "login",
+	})
+	elapsed := time.Since(start)
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("expected 504 on timed-out Resend API, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if elapsed > time.Second {
+		t.Fatalf("expected bounded mailer timeout (<1s), took %s", elapsed)
+	}
+
+	// 2. Verify global + OTP rate limiting sets standard headers and returns 429 with Retry-After.
+	h2, _ := setupTestServer(t)
+	first := doJSON(t, h2, http.MethodGet, "/api/v1/products", "", nil)
+	if first.Header().Get("X-RateLimit-Limit") == "" || first.Header().Get("X-RateLimit-Remaining") == "" {
+		t.Fatalf("expected X-RateLimit-Limit and X-RateLimit-Remaining headers on API response")
+	}
+
+	var got429 bool
+	var retryAfter string
+	for i := 0; i < 8; i++ {
+		r := doJSON(t, h2, http.MethodPost, "/api/v1/auth/send-otp", "", map[string]string{
+			"phone":   "9876543210",
+			"purpose": "login",
+		})
+		if r.Code == http.StatusTooManyRequests {
+			got429 = true
+			retryAfter = r.Header().Get("Retry-After")
+			break
+		}
+	}
+	if !got429 || retryAfter == "" {
+		t.Fatalf("expected 429 Too Many Requests with Retry-After after repeated OTP requests (got429=%v retryAfter=%q)", got429, retryAfter)
 	}
 }

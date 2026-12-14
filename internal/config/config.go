@@ -26,11 +26,9 @@ type Config struct {
 	StoreFile         string
 	DatabaseURL       string
 	DatabaseDirectURL string
-	SMTPHost          string
-	SMTPPort          string
-	SMTPUser          string
-	SMTPPass          string
-	SMTPFrom          string
+	ResendAPIKey      string
+	EmailFrom         string
+	RequestTimeout    time.Duration
 	ShutdownTimeout   time.Duration
 }
 
@@ -68,6 +66,16 @@ func Load() Config {
 	dbURL := getEnv("DATABASE_URL", "")
 	dbDirect := getEnv("DATABASE_URL_UNPOOLED", dbURL)
 
+	reqTimeout := 15 * time.Second
+	if rawReqTO := strings.TrimSpace(os.Getenv("REQUEST_TIMEOUT")); rawReqTO != "" {
+		if parsed, err := time.ParseDuration(rawReqTO); err == nil && parsed > 0 {
+			reqTimeout = parsed
+		}
+	}
+
+	resendAPIKey := getEnv("RESEND_API_KEY", getEnv("EMAIL_API_KEY", ""))
+	emailFrom := getEnv("EMAIL_FROM", getEnv("RESEND_FROM", ""))
+
 	return Config{
 		Port:              getEnv("PORT", "8080"),
 		Env:               env,
@@ -79,11 +87,9 @@ func Load() Config {
 		StoreFile:         getEnv("STORE_FILE", "data/store.json"),
 		DatabaseURL:       dbURL,
 		DatabaseDirectURL: dbDirect,
-		SMTPHost:          getEnv("SMTP_HOST", "smtp.gmail.com"),
-		SMTPPort:          getEnv("SMTP_PORT", "587"),
-		SMTPUser:          getEnv("SMTP_USER", ""),
-		SMTPPass:          getEnv("SMTP_PASS", ""),
-		SMTPFrom:          getEnv("SMTP_FROM", ""),
+		ResendAPIKey:      resendAPIKey,
+		EmailFrom:         emailFrom,
+		RequestTimeout:    reqTimeout,
 		ShutdownTimeout:   10 * time.Second,
 	}
 }

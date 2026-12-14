@@ -1,13 +1,18 @@
 package handlers
 
 import (
+	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"log"
+	"math"
 	"math/big"
 	"net/http"
 	"net/mail"
+	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -30,12 +35,13 @@ const (
 var phoneRegex = regexp.MustCompile(`^[6-9]\d{9}$`)
 
 type AuthHandler struct {
-	users     repository.UserRepository
-	merchants repository.MerchantRepository
-	addresses repository.AddressRepository
-	mailer    mailer.Sender
-	jwtMgr    *auth.JWTManager
-	env       string
+	users      repository.UserRepository
+	merchants  repository.MerchantRepository
+	addresses  repository.AddressRepository
+	mailer     mailer.Sender
+	jwtMgr     *auth.JWTManager
+	phoneLimit *middleware.RateLimiter
+	env        string
 }
 
 func NewAuthHandler(
@@ -47,12 +53,13 @@ func NewAuthHandler(
 	env string,
 ) *AuthHandler {
 	return &AuthHandler{
-		users:     users,
-		merchants: merchants,
-		addresses: addresses,
-		mailer:    mailSender,
-		jwtMgr:    jwtMgr,
-		env:       env,
+		users:      users,
+		merchants:  merchants,
+		addresses:  addresses,
+		mailer:     mailSender,
+		jwtMgr:     jwtMgr,
+		phoneLimit: middleware.NewRateLimiter(5, 10*time.Minute),
+		env:        env,
 	}
 }
 
@@ -75,6 +82,19 @@ func (h *AuthHandler) SendOTP(c *gin.Context) {
 	}
 
 	purpose := strings.ToLower(strings.TrimSpace(req.Purpose))
+	if allowed, _, retryAfter := h.phoneLimit.AllowWithInfo(phone); !allowed {
+		sec := int(math.Ceil(retryAfter.Seconds()))
+		if sec < 1 {
+			sec = 1
+		}
+		c.Header("Retry-After", strconv.Itoa(sec))
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"error":      "too many OTP requests for this mobile number, please wait before retrying",
+			"retryAfter": sec,
+		})
+		return
+	}
+
 	existingUser, lookupErr := h.users.FindByPhone(phone)
 
 	var targetEmail string
@@ -150,6 +170,10 @@ func (h *AuthHandler) SendOTP(c *gin.Context) {
 		if err := h.mailer.SendOTP(targetEmail, code, purpose); err != nil {
 			_ = h.users.DeleteOTP(phone)
 			log.Printf("error sending OTP email to %s: %v", maskEmail(targetEmail), err)
+			if os.IsTimeout(err) || errors.Is(err, context.DeadlineExceeded) {
+				c.JSON(http.StatusGatewayTimeout, gin.H{"error": "email service timed out, please try again shortly"})
+				return
+			}
 			c.JSON(http.StatusBadGateway, gin.H{"error": "unable to send OTP email, please try again"})
 			return
 		}

@@ -2,8 +2,10 @@ package auth
 
 import (
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"time"
@@ -99,6 +101,27 @@ func (m *JWTManager) VerifyToken(tokenStr string) (*Claims, error) {
 		return nil, ErrInvalidToken
 	}
 	return claims, nil
+}
+
+func (m *JWTManager) TTL() time.Duration {
+	return m.ttl
+}
+
+// GenerateOpaqueToken creates a 256-bit cryptographically random URL-safe refresh token.
+func GenerateOpaqueToken() (string, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// HashRefreshToken computes a domain-separated HMAC-SHA256 digest for storing refresh tokens safely.
+func (m *JWTManager) HashRefreshToken(raw string) string {
+	mac := hmac.New(sha256.New, m.secret)
+	mac.Write([]byte("ks-refresh-v1:"))
+	mac.Write([]byte(raw))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 // HashOTP computes a domain-separated HMAC-SHA256 digest so OTPs are never stored in plaintext.

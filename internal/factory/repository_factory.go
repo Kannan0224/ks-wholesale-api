@@ -35,9 +35,10 @@ func (f *RepositoryFactory) Create() (repository.Repositories, error) {
 			return repository.Repositories{}, err
 		}
 		return repository.Repositories{
-			Categories: postgres.NewCategoryRepo(pool),
-			Users:      postgres.NewUserRepo(pool),
-			Addresses:  postgres.NewAddressRepo(pool),
+			Categories:    postgres.NewCategoryRepo(pool),
+			Users:         postgres.NewUserRepo(pool),
+			RefreshTokens: postgres.NewRefreshTokenRepo(pool),
+			Addresses:     postgres.NewAddressRepo(pool),
 			Products:   postgres.NewProductRepo(pool),
 			Orders:     postgres.NewOrderRepo(pool),
 			Merchants:  postgres.NewMerchantRepo(pool),
@@ -59,9 +60,10 @@ func (f *RepositoryFactory) Create() (repository.Repositories, error) {
 			return repository.Repositories{}, err
 		}
 		return repository.Repositories{
-			Categories:  store.NewCategoryRepo(ds),
-			Users:       store.NewUserRepo(ds),
-			Addresses:   store.NewAddressRepo(ds),
+			Categories:    store.NewCategoryRepo(ds),
+			Users:         store.NewUserRepo(ds),
+			RefreshTokens: store.NewRefreshTokenRepo(ds),
+			Addresses:     store.NewAddressRepo(ds),
 			Products:    store.NewProductRepo(ds),
 			Orders:      store.NewOrderRepo(ds),
 			Merchants:   store.NewMerchantRepo(ds),
@@ -76,9 +78,10 @@ func (f *RepositoryFactory) Create() (repository.Repositories, error) {
 			return repository.Repositories{}, err
 		}
 		return repository.Repositories{
-			Categories:  store.NewCategoryRepo(ds),
-			Users:       store.NewUserRepo(ds),
-			Addresses:   store.NewAddressRepo(ds),
+			Categories:    store.NewCategoryRepo(ds),
+			Users:         store.NewUserRepo(ds),
+			RefreshTokens: store.NewRefreshTokenRepo(ds),
+			Addresses:     store.NewAddressRepo(ds),
 			Products:    store.NewProductRepo(ds),
 			Orders:      store.NewOrderRepo(ds),
 			Merchants:   store.NewMerchantRepo(ds),

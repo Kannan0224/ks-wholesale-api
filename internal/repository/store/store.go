@@ -21,7 +21,8 @@ type snapshot struct {
 	Orders     []models.Order               `json:"orders"`
 	Merchants  []models.Merchant            `json:"merchants"`
 	Ledgers    []models.MerchantLedgerEntry `json:"ledgers"`
-	Offers     []models.SpecialOffer        `json:"offers"`
+	Offers        []models.SpecialOffer         `json:"offers"`
+	RefreshTokens []repository.RefreshTokenRecord `json:"refreshTokens,omitempty"`
 }
 
 // DataStore holds synchronized in-memory/file state for unit tests (zero hardcoded domain items).
@@ -29,15 +30,16 @@ type DataStore struct {
 	mu       sync.RWMutex
 	filePath string
 
-	categories []models.Category
-	users      []models.User
-	addresses  []models.UserAddress
-	products   []models.Product
-	orders     []models.Order
-	merchants  []models.Merchant
-	ledgers    []models.MerchantLedgerEntry
-	offers     []models.SpecialOffer
-	otps       map[string]repository.OTPRecord
+	categories    []models.Category
+	users         []models.User
+	addresses     []models.UserAddress
+	products      []models.Product
+	orders        []models.Order
+	merchants     []models.Merchant
+	ledgers       []models.MerchantLedgerEntry
+	offers        []models.SpecialOffer
+	otps          map[string]repository.OTPRecord
+	refreshTokens []repository.RefreshTokenRecord
 }
 
 func NewDataStore(filePath string) (*DataStore, error) {
@@ -69,6 +71,7 @@ func (ds *DataStore) loadFromDisk() error {
 	ds.merchants = snap.Merchants
 	ds.ledgers = snap.Ledgers
 	ds.offers = snap.Offers
+	ds.refreshTokens = snap.RefreshTokens
 	return nil
 }
 
@@ -86,8 +89,9 @@ func (ds *DataStore) saveToDiskLocked() error {
 		Products:   ds.products,
 		Orders:     ds.orders,
 		Merchants:  ds.merchants,
-		Ledgers:    ds.ledgers,
-		Offers:     ds.offers,
+		Ledgers:       ds.ledgers,
+		Offers:        ds.offers,
+		RefreshTokens: ds.refreshTokens,
 	}
 	raw, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {

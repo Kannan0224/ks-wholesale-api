@@ -35,31 +35,40 @@ const (
 var phoneRegex = regexp.MustCompile(`^[6-9]\d{9}$`)
 
 type AuthHandler struct {
-	users      repository.UserRepository
-	merchants  repository.MerchantRepository
-	addresses  repository.AddressRepository
-	mailer     mailer.Sender
-	jwtMgr     *auth.JWTManager
-	phoneLimit *middleware.RateLimiter
-	env        string
+	users         repository.UserRepository
+	refreshTokens repository.RefreshTokenRepository
+	merchants     repository.MerchantRepository
+	addresses     repository.AddressRepository
+	mailer        mailer.Sender
+	jwtMgr        *auth.JWTManager
+	refreshTTL    time.Duration
+	phoneLimit    *middleware.RateLimiter
+	env           string
 }
 
 func NewAuthHandler(
 	users repository.UserRepository,
+	refreshTokens repository.RefreshTokenRepository,
 	merchants repository.MerchantRepository,
 	addresses repository.AddressRepository,
 	mailSender mailer.Sender,
 	jwtMgr *auth.JWTManager,
+	refreshTTL time.Duration,
 	env string,
 ) *AuthHandler {
+	if refreshTTL <= 0 {
+		refreshTTL = 30 * 24 * time.Hour
+	}
 	return &AuthHandler{
-		users:      users,
-		merchants:  merchants,
-		addresses:  addresses,
-		mailer:     mailSender,
-		jwtMgr:     jwtMgr,
-		phoneLimit: middleware.NewRateLimiter(5, 10*time.Minute),
-		env:        env,
+		users:         users,
+		refreshTokens: refreshTokens,
+		merchants:     merchants,
+		addresses:     addresses,
+		mailer:        mailSender,
+		jwtMgr:        jwtMgr,
+		refreshTTL:    refreshTTL,
+		phoneLimit:    middleware.NewRateLimiter(5, 10*time.Minute),
+		env:           env,
 	}
 }
 
@@ -313,12 +322,7 @@ func (h *AuthHandler) Signup(c *gin.Context) {
 		}
 	}
 
-	token, err := h.jwtMgr.GenerateToken(user)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate token"})
-		return
-	}
-	c.JSON(http.StatusCreated, gin.H{"user": user, "token": token})
+	h.issueAuthResponseWithStatus(c, user, http.StatusCreated)
 }
 
 type loginRequest struct {
@@ -386,7 +390,7 @@ func (h *AuthHandler) LoginWithPassword(c *gin.Context) {
 	}
 
 	if err != nil || user.PasswordHash == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid credentials or password not set for this account"})
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid mobile/email or password"})
 		return
 	}
 
@@ -490,34 +494,258 @@ func (h *AuthHandler) ChangePassword(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save password"})
 		return
 	}
+	if h.refreshTokens != nil {
+		_ = h.refreshTokens.RevokeAllForUser(user.ID)
+	}
 	c.JSON(http.StatusOK, gin.H{"updated": true})
 }
 
-func (h *AuthHandler) issueAuthResponse(c *gin.Context, user models.User) {
-	var merchantSummary *models.MerchantSummary
+func (h *AuthHandler) cookiePolicy(c *gin.Context) (secure bool, sameSite http.SameSite) {
+	isHTTPS := c.Request.TLS != nil ||
+		strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https") ||
+		h.env == "production"
+	if isHTTPS {
+		return true, http.SameSiteNoneMode
+	}
+	return false, http.SameSiteLaxMode
+}
+
+func (h *AuthHandler) setAuthCookies(c *gin.Context, accessJWT, refreshRaw string) {
+	secure, sameSite := h.cookiePolicy(c)
+
+	accessMaxAge := int(h.jwtMgr.TTL().Seconds())
+	if accessMaxAge < 60 {
+		accessMaxAge = 60
+	}
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     middleware.AccessCookieName,
+		Value:    accessJWT,
+		Path:     "/api/v1",
+		MaxAge:   accessMaxAge,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: sameSite,
+	})
+
+	if refreshRaw != "" {
+		refreshMaxAge := int(h.refreshTTL.Seconds())
+		if refreshMaxAge < 60 {
+			refreshMaxAge = 60
+		}
+		http.SetCookie(c.Writer, &http.Cookie{
+			Name:     middleware.RefreshCookieName,
+			Value:    refreshRaw,
+			Path:     "/api/v1/auth",
+			MaxAge:   refreshMaxAge,
+			HttpOnly: true,
+			Secure:   secure,
+			SameSite: sameSite,
+		})
+	}
+}
+
+func (h *AuthHandler) clearAuthCookies(c *gin.Context) {
+	secure, sameSite := h.cookiePolicy(c)
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     middleware.AccessCookieName,
+		Value:    "",
+		Path:     "/api/v1",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: sameSite,
+	})
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     middleware.RefreshCookieName,
+		Value:    "",
+		Path:     "/api/v1/auth",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: sameSite,
+	})
+}
+
+func (h *AuthHandler) loadActiveMerchantSummary(user models.User) (*models.MerchantSummary, int, string) {
 	if user.AccountType == models.AccountTypeMerchant && user.MerchantID != "" && h.merchants != nil {
 		m, mErr := h.merchants.FindByID(user.MerchantID)
 		if mErr != nil {
-			c.JSON(http.StatusForbidden, gin.H{"error": "linked merchant account not found"})
-			return
+			return nil, http.StatusForbidden, "linked merchant account not found"
 		}
 		if m.Status == models.MerchantSuspended {
-			c.JSON(http.StatusForbidden, gin.H{"error": "merchant account is suspended, please contact support"})
-			return
+			return nil, http.StatusForbidden, "merchant account is suspended, please contact support"
 		}
-		merchantSummary = buildMerchantSummary(m)
+		return buildMerchantSummary(m), 0, ""
+	}
+	return nil, 0, ""
+}
+
+func (h *AuthHandler) issueAuthResponse(c *gin.Context, user models.User) {
+	h.issueAuthResponseWithStatus(c, user, http.StatusOK)
+}
+
+func (h *AuthHandler) issueAuthResponseWithStatus(c *gin.Context, user models.User, status int) {
+	merchantSummary, errStatus, errMsg := h.loadActiveMerchantSummary(user)
+	if errStatus != 0 {
+		c.JSON(errStatus, gin.H{"error": errMsg})
+		return
 	}
 
-	token, err := h.jwtMgr.GenerateToken(user)
+	accessToken, err := h.jwtMgr.GenerateToken(user)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate token"})
 		return
 	}
-	resp := gin.H{"user": user, "token": token}
+
+	var refreshRaw string
+	if h.refreshTokens != nil {
+		raw, rErr := auth.GenerateOpaqueToken()
+		if rErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create refresh session"})
+			return
+		}
+		rec := repository.RefreshTokenRecord{
+			UserID:    user.ID,
+			TokenHash: h.jwtMgr.HashRefreshToken(raw),
+			ExpiresAt: time.Now().UTC().Add(h.refreshTTL),
+		}
+		if err := h.refreshTokens.Create(rec); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to persist refresh session"})
+			return
+		}
+		refreshRaw = raw
+	}
+
+	h.setAuthCookies(c, accessToken, refreshRaw)
+
+	resp := gin.H{"user": user}
+	if merchantSummary != nil {
+		resp["merchant"] = merchantSummary
+	}
+	c.JSON(status, resp)
+}
+
+func (h *AuthHandler) rotateRefreshSession(c *gin.Context) (models.User, *models.MerchantSummary, int, string) {
+	rawRefresh, err := c.Cookie(middleware.RefreshCookieName)
+	rawRefresh = strings.TrimSpace(rawRefresh)
+	if err != nil || rawRefresh == "" || h.refreshTokens == nil {
+		return models.User{}, nil, http.StatusUnauthorized, "refresh session missing"
+	}
+
+	hash := h.jwtMgr.HashRefreshToken(rawRefresh)
+	rec, err := h.refreshTokens.FindByTokenHash(hash)
+	if err != nil {
+		return models.User{}, nil, http.StatusUnauthorized, "invalid refresh session"
+	}
+	if rec.RevokedAt != nil {
+		// Token reuse detected — revoke the entire session family to contain theft.
+		_ = h.refreshTokens.RevokeFamily(rec.FamilyID)
+		return models.User{}, nil, http.StatusUnauthorized, "refresh session revoked"
+	}
+	if !rec.ExpiresAt.After(time.Now().UTC()) {
+		return models.User{}, nil, http.StatusUnauthorized, "refresh session expired"
+	}
+
+	user, err := h.users.FindByID(rec.UserID)
+	if err != nil {
+		_ = h.refreshTokens.RevokeFamily(rec.FamilyID)
+		return models.User{}, nil, http.StatusUnauthorized, "account not found"
+	}
+
+	merchantSummary, errStatus, errMsg := h.loadActiveMerchantSummary(user)
+	if errStatus != 0 {
+		_ = h.refreshTokens.RevokeFamily(rec.FamilyID)
+		return models.User{}, nil, errStatus, errMsg
+	}
+
+	nextRefreshRaw, err := auth.GenerateOpaqueToken()
+	if err != nil {
+		return models.User{}, nil, http.StatusInternalServerError, "failed to rotate refresh token"
+	}
+	replacement := repository.RefreshTokenRecord{
+		UserID:    user.ID,
+		FamilyID:  rec.FamilyID,
+		TokenHash: h.jwtMgr.HashRefreshToken(nextRefreshRaw),
+		ExpiresAt: time.Now().UTC().Add(h.refreshTTL),
+	}
+	if err := h.refreshTokens.Rotate(rec.ID, replacement); err != nil {
+		_ = h.refreshTokens.RevokeFamily(rec.FamilyID)
+		return models.User{}, nil, http.StatusUnauthorized, "refresh session could not be rotated"
+	}
+
+	accessToken, err := h.jwtMgr.GenerateToken(user)
+	if err != nil {
+		return models.User{}, nil, http.StatusInternalServerError, "failed to generate access token"
+	}
+
+	h.setAuthCookies(c, accessToken, nextRefreshRaw)
+	return user, merchantSummary, 0, ""
+}
+
+// Refresh rotates the HttpOnly refresh cookie and issues a fresh short-lived access cookie.
+func (h *AuthHandler) Refresh(c *gin.Context) {
+	user, merchantSummary, errStatus, errMsg := h.rotateRefreshSession(c)
+	if errStatus != 0 {
+		if errStatus == http.StatusUnauthorized || errStatus == http.StatusForbidden {
+			h.clearAuthCookies(c)
+		}
+		c.JSON(errStatus, gin.H{"error": errMsg})
+		return
+	}
+
+	resp := gin.H{"user": user}
 	if merchantSummary != nil {
 		resp["merchant"] = merchantSummary
 	}
 	c.JSON(http.StatusOK, resp)
+}
+
+// Session silently restores an active user session on browser refresh (falling back to refresh cookie rotation).
+func (h *AuthHandler) Session(c *gin.Context) {
+	if accessCookie, err := c.Cookie(middleware.AccessCookieName); err == nil {
+		if trimmed := strings.TrimSpace(accessCookie); trimmed != "" {
+			if claims, vErr := h.jwtMgr.VerifyToken(trimmed); vErr == nil {
+				if user, uErr := h.users.FindByID(claims.UserID); uErr == nil {
+					merchantSummary, errStatus, _ := h.loadActiveMerchantSummary(user)
+					if errStatus == 0 {
+						resp := gin.H{"authenticated": true, "user": user}
+						if merchantSummary != nil {
+							resp["merchant"] = merchantSummary
+						}
+						c.JSON(http.StatusOK, resp)
+						return
+					}
+				}
+			}
+		}
+	}
+
+	user, merchantSummary, errStatus, _ := h.rotateRefreshSession(c)
+	if errStatus != 0 {
+		h.clearAuthCookies(c)
+		c.JSON(http.StatusOK, gin.H{"authenticated": false, "user": nil})
+		return
+	}
+
+	resp := gin.H{"authenticated": true, "user": user}
+	if merchantSummary != nil {
+		resp["merchant"] = merchantSummary
+	}
+	c.JSON(http.StatusOK, resp)
+}
+
+// Logout revokes the current refresh token family and clears both HttpOnly auth cookies.
+func (h *AuthHandler) Logout(c *gin.Context) {
+	if rawRefresh, err := c.Cookie(middleware.RefreshCookieName); err == nil {
+		if trimmed := strings.TrimSpace(rawRefresh); trimmed != "" && h.refreshTokens != nil {
+			hash := h.jwtMgr.HashRefreshToken(trimmed)
+			if rec, fErr := h.refreshTokens.FindByTokenHash(hash); fErr == nil {
+				_ = h.refreshTokens.RevokeFamily(rec.FamilyID)
+			}
+		}
+	}
+	h.clearAuthCookies(c)
+	c.JSON(http.StatusOK, gin.H{"loggedOut": true})
 }
 
 func (h *AuthHandler) Me(c *gin.Context) {

@@ -55,6 +55,7 @@ func NewOrderHandler(
 
 type placeOrderItemReq struct {
 	ProductID string `json:"productId" binding:"required"`
+	VariantID string `json:"variantId" binding:"max=64"`
 	Qty       int    `json:"qty" binding:"required,gt=0,lte=10000"`
 }
 
@@ -507,31 +508,36 @@ func (h *OrderHandler) Overview(c *gin.Context) {
 
 type reservedStockItem struct {
 	productID string
+	variantID string
 	qty       int
 }
 
-// mergeOrderItems collapses duplicate productId entries so stock validation cannot be bypassed.
+// mergeOrderItems collapses duplicate (productId, variantId) entries so stock validation cannot be bypassed.
 func mergeOrderItems(items []placeOrderItemReq) ([]placeOrderItemReq, error) {
 	if len(items) == 0 || len(items) > maxOrderLineItems {
 		return nil, fmt.Errorf("order must contain between 1 and %d line items", maxOrderLineItems)
 	}
 	order := make([]string, 0, len(items))
-	totals := make(map[string]int, len(items))
+	mergedMap := make(map[string]placeOrderItemReq, len(items))
 	for _, it := range items {
 		if it.Qty <= 0 || it.Qty > maxQtyPerLineItem {
 			return nil, fmt.Errorf("quantity must be between 1 and %d", maxQtyPerLineItem)
 		}
-		if _, exists := totals[it.ProductID]; !exists {
-			order = append(order, it.ProductID)
-		}
-		totals[it.ProductID] += it.Qty
-		if totals[it.ProductID] > maxQtyPerLineItem {
-			return nil, fmt.Errorf("total quantity for product %s exceeds %d", it.ProductID, maxQtyPerLineItem)
+		key := it.ProductID + "::" + it.VariantID
+		if existing, exists := mergedMap[key]; !exists {
+			order = append(order, key)
+			mergedMap[key] = it
+		} else {
+			existing.Qty += it.Qty
+			if existing.Qty > maxQtyPerLineItem {
+				return nil, fmt.Errorf("total quantity for product %s exceeds %d", it.ProductID, maxQtyPerLineItem)
+			}
+			mergedMap[key] = existing
 		}
 	}
 	merged := make([]placeOrderItemReq, 0, len(order))
-	for _, id := range order {
-		merged = append(merged, placeOrderItemReq{ProductID: id, Qty: totals[id]})
+	for _, key := range order {
+		merged = append(merged, mergedMap[key])
 	}
 	return merged, nil
 }
@@ -541,7 +547,7 @@ func (h *OrderHandler) reserveOrderLines(items []placeOrderItemReq) ([]factory.O
 	reserved := make([]reservedStockItem, 0, len(items))
 
 	for _, item := range items {
-		prod, err := h.products.ReserveStock(item.ProductID, item.Qty)
+		prod, err := h.products.ReserveVariantStock(item.ProductID, item.VariantID, item.Qty)
 		if err != nil {
 			h.rollbackReserved(reserved)
 			if err == repository.ErrInsufficientStock {
@@ -549,16 +555,27 @@ func (h *OrderHandler) reserveOrderLines(items []placeOrderItemReq) ([]factory.O
 			}
 			return nil, nil, fmt.Errorf("product not found: %s", item.ProductID)
 		}
-		reserved = append(reserved, reservedStockItem{productID: item.ProductID, qty: item.Qty})
+		reserved = append(reserved, reservedStockItem{productID: item.ProductID, variantID: item.VariantID, qty: item.Qty})
 		// Restore pre-reservation stock on the in-memory copy passed to BuildOrder's invariant check.
+		if len(prod.Variants) > 0 {
+			varsCopy := append([]models.ProductVariant(nil), prod.Variants...)
+			for i := range varsCopy {
+				if (item.VariantID == "" && varsCopy[i].IsDefault) || varsCopy[i].ID == item.VariantID {
+					varsCopy[i].StockQty += item.Qty
+					varsCopy[i].InStock = true
+					break
+				}
+			}
+			prod.Variants = varsCopy
+		}
 		prod.StockQty += item.Qty
-		lines = append(lines, factory.OrderLineInput{Product: prod, Qty: item.Qty})
+		lines = append(lines, factory.OrderLineInput{Product: prod, VariantID: item.VariantID, Qty: item.Qty})
 	}
 	return lines, reserved, nil
 }
 
 func (h *OrderHandler) rollbackReserved(reserved []reservedStockItem) {
 	for _, r := range reserved {
-		_ = h.products.ReleaseStock(r.productID, r.qty)
+		_ = h.products.ReleaseVariantStock(r.productID, r.variantID, r.qty)
 	}
 }

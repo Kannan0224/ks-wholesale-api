@@ -51,6 +51,25 @@ type OTPRecord struct {
 	Attempts  int
 }
 
+type RefreshTokenRecord struct {
+	ID         string
+	UserID     string
+	FamilyID   string
+	TokenHash  string
+	ExpiresAt  time.Time
+	RevokedAt  *time.Time
+	ReplacedBy string
+	CreatedAt  time.Time
+}
+
+type RefreshTokenRepository interface {
+	Create(rec RefreshTokenRecord) error
+	FindByTokenHash(tokenHash string) (RefreshTokenRecord, error)
+	Rotate(oldID string, replacement RefreshTokenRecord) error
+	RevokeFamily(familyID string) error
+	RevokeAllForUser(userID string) error
+}
+
 type CategoryRepository interface {
 	List() ([]models.Category, error)
 	Upsert(category models.Category) error
@@ -75,8 +94,11 @@ type ProductRepository interface {
 	FindByID(id string) (models.Product, error)
 	Create(product models.Product) (models.Product, error)
 	Update(product models.Product) (models.Product, error)
+	Delete(id string) error
 	ReserveStock(id string, qty int) (models.Product, error)
 	ReleaseStock(id string, qty int) error
+	ReserveVariantStock(id, variantID string, qty int) (models.Product, error)
+	ReleaseVariantStock(id, variantID string, qty int) error
 }
 
 type OrderRepository interface {
@@ -115,13 +137,14 @@ type AddressRepository interface {
 
 // Repositories groups domain repositories constructed by RepositoryFactory.
 type Repositories struct {
-	Categories  CategoryRepository
-	Users       UserRepository
-	Addresses   AddressRepository
-	Products    ProductRepository
-	Orders      OrderRepository
-	Merchants   MerchantRepository
-	Offers      OfferRepository
-	HealthCheck func() error
-	Close       func() error
+	Categories    CategoryRepository
+	Users         UserRepository
+	RefreshTokens RefreshTokenRepository
+	Addresses     AddressRepository
+	Products      ProductRepository
+	Orders        OrderRepository
+	Merchants     MerchantRepository
+	Offers        OfferRepository
+	HealthCheck   func() error
+	Close         func() error
 }

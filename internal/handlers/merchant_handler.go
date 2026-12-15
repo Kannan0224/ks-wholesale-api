@@ -1,10 +1,12 @@
 package handlers
 
 import (
+	"log"
 	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"golang.org/x/crypto/bcrypt"
 	"ks-wholesale-api/internal/middleware"
 	"ks-wholesale-api/internal/models"
 	"ks-wholesale-api/internal/repository"
@@ -13,10 +15,19 @@ import (
 type MerchantHandler struct {
 	merchants repository.MerchantRepository
 	users     repository.UserRepository
+	addresses repository.AddressRepository
 }
 
-func NewMerchantHandler(merchants repository.MerchantRepository, users repository.UserRepository) *MerchantHandler {
-	return &MerchantHandler{merchants: merchants, users: users}
+func NewMerchantHandler(
+	merchants repository.MerchantRepository,
+	users repository.UserRepository,
+	addresses repository.AddressRepository,
+) *MerchantHandler {
+	return &MerchantHandler{
+		merchants: merchants,
+		users:     users,
+		addresses: addresses,
+	}
 }
 
 func (h *MerchantHandler) List(c *gin.Context) {
@@ -36,7 +47,12 @@ type createMerchantRequest struct {
 	OwnerName    string  `json:"ownerName" binding:"required,min=2,max=80"`
 	Phone        string  `json:"phone" binding:"required"`
 	Email        string  `json:"email" binding:"max=120"`
-	City         string  `json:"city" binding:"required"`
+	Password     string  `json:"password" binding:"max=72"`
+	Address      string  `json:"address" binding:"max=300"`
+	City         string  `json:"city" binding:"required,max=80"`
+	State        string  `json:"state" binding:"max=80"`
+	Country      string  `json:"country" binding:"max=80"`
+	Pincode      string  `json:"pincode" binding:"max=12"`
 	CreditLimit  float64 `json:"creditLimit" binding:"gte=0"`
 	OpeningDebt  float64 `json:"openingDebt" binding:"gte=0"`
 	Notes        string  `json:"notes"`
@@ -66,18 +82,49 @@ func (h *MerchantHandler) Create(c *gin.Context) {
 		merchantEmail = parsed
 	}
 
+	var pwHash string
+	if req.Password != "" {
+		if errMsg := validatePassword(req.Password); errMsg != "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
+			return
+		}
+		hashed, hashErr := bcrypt.GenerateFromPassword([]byte(req.Password), bcryptCost)
+		if hashErr != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to process password"})
+			return
+		}
+		pwHash = string(hashed)
+	}
+
+	address := strings.TrimSpace(req.Address)
+	city := strings.TrimSpace(req.City)
+	state := strings.TrimSpace(req.State)
+	country := strings.TrimSpace(req.Country)
+	if country == "" {
+		country = "India"
+	}
+	pincode := strings.TrimSpace(req.Pincode)
+	if pincode != "" && len(pincode) < 4 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "enter a valid pincode / postal code"})
+		return
+	}
+
 	var existingUser *models.User
 	if h.users != nil {
 		if u, uErr := h.users.FindByPhone(phone); uErr == nil {
-			if u.Role == models.RoleAdmin {
-				c.JSON(http.StatusConflict, gin.H{"error": "mobile number belongs to an admin account"})
-				return
-			}
-			if u.AccountType == models.AccountTypeMerchant && u.MerchantID != "" {
-				c.JSON(http.StatusConflict, gin.H{"error": "mobile number is already linked to a merchant account"})
+			if u.Role == models.RoleAdmin || (u.AccountType == models.AccountTypeMerchant && u.MerchantID != "") {
+				c.JSON(http.StatusConflict, gin.H{"error": "mobile number already exists"})
 				return
 			}
 			existingUser = &u
+		}
+		if merchantEmail != "" {
+			if byEmail, eErr := h.users.FindByEmail(merchantEmail); eErr == nil {
+				if existingUser == nil || byEmail.ID != existingUser.ID {
+					c.JSON(http.StatusConflict, gin.H{"error": "email address already exists"})
+					return
+				}
+			}
 		}
 	}
 
@@ -86,7 +133,7 @@ func (h *MerchantHandler) Create(c *gin.Context) {
 			BusinessName: strings.TrimSpace(req.BusinessName),
 			OwnerName:    strings.TrimSpace(req.OwnerName),
 			Phone:        phone,
-			City:         strings.TrimSpace(req.City),
+			City:         city,
 			CreditLimit:  req.CreditLimit,
 			Status:       models.MerchantActive,
 			Notes:        strings.TrimSpace(req.Notes),
@@ -97,13 +144,14 @@ func (h *MerchantHandler) Create(c *gin.Context) {
 	)
 	if err != nil {
 		if err == repository.ErrAlreadyExists {
-			c.JSON(http.StatusConflict, gin.H{"error": "a merchant with this mobile number already exists"})
+			c.JSON(http.StatusConflict, gin.H{"error": "mobile number already exists"})
 			return
 		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
+	var linkedUser models.User
 	if h.users != nil {
 		if existingUser != nil {
 			existingUser.AccountType = models.AccountTypeMerchant
@@ -112,23 +160,85 @@ func (h *MerchantHandler) Create(c *gin.Context) {
 				existingUser.Email = merchantEmail
 				existingUser.EmailVerified = true
 			}
-			_, _ = h.users.Update(*existingUser)
+			if address != "" {
+				existingUser.Address = address
+			}
+			if city != "" {
+				existingUser.City = city
+			}
+			if state != "" {
+				existingUser.State = state
+			}
+			if strings.TrimSpace(req.Country) != "" {
+				existingUser.Country = country
+			}
+			if pincode != "" {
+				existingUser.Pincode = pincode
+			}
+			if updatedUser, uErr := h.users.Update(*existingUser); uErr == nil {
+				linkedUser = updatedUser
+			} else {
+				log.Printf("warn: failed to upgrade user %s for merchant %s: %v", existingUser.ID, created.ID, uErr)
+			}
+			if pwHash != "" {
+				if pErr := h.users.UpdatePassword(existingUser.ID, pwHash); pErr != nil {
+					log.Printf("warn: failed to set password for merchant user %s: %v", existingUser.ID, pErr)
+				} else {
+					linkedUser.HasPassword = true
+				}
+			}
 		} else {
-			_, _ = h.users.Create(models.User{
+			createdUser, uErr := h.users.Create(models.User{
 				Name:           created.OwnerName,
 				Phone:          created.Phone,
 				Email:          merchantEmail,
 				EmailVerified:  merchantEmail != "",
+				PasswordHash:   pwHash,
 				Role:           models.RoleUser,
 				AccountType:    models.AccountTypeMerchant,
 				MerchantID:     created.ID,
-				City:           created.City,
+				Address:        address,
+				City:           city,
+				State:          state,
+				Country:        country,
+				Pincode:        pincode,
 				Language:       "en",
 				WhatsappAlerts: true,
 			})
+			if uErr != nil {
+				log.Printf("warn: failed to create user for merchant %s: %v", created.ID, uErr)
+			} else {
+				linkedUser = createdUser
+			}
 		}
 	}
-	c.JSON(http.StatusCreated, gin.H{"merchant": created})
+
+	if h.addresses != nil && linkedUser.ID != "" && address != "" {
+		pin := pincode
+		if pin == "" {
+			pin = "625001"
+		}
+		if _, addrErr := h.addresses.Create(models.UserAddress{
+			UserID:        linkedUser.ID,
+			Label:         "Store",
+			RecipientName: created.BusinessName,
+			Phone:         created.Phone,
+			AddressLine:   address,
+			City:          city,
+			State:         state,
+			Country:       country,
+			Pincode:       pin,
+			IsDefault:     true,
+		}); addrErr != nil {
+			log.Printf("warn: failed to seed delivery address for merchant user %s: %v", linkedUser.ID, addrErr)
+		}
+	}
+
+	resp := gin.H{"merchant": created}
+	if linkedUser.ID != "" {
+		resp["user"] = linkedUser
+	}
+	c.JSON(http.StatusCreated, resp)
 }
 
 type updateMerchantRequest struct {

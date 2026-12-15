@@ -54,7 +54,10 @@ func EnsureSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	if _, err := pool.Exec(ctx, initSchemaSQL); err != nil {
 		return err
 	}
-	_, err := pool.Exec(ctx, userAddressesSQL)
+	if _, err := pool.Exec(ctx, userAddressesSQL); err != nil {
+		return err
+	}
+	_, err := pool.Exec(ctx, refreshTokensSQL)
 	return err
 }
 

@@ -30,6 +30,7 @@ type ProductInput struct {
 	Description   string
 	GSTSlab       int
 	HSN           string
+	Variants      []models.ProductVariant
 }
 
 // BuildProduct creates a normalized Product with authoritative calculated pricing.
@@ -45,6 +46,29 @@ func BuildProduct(in ProductInput) models.Product {
 	discountType := in.DiscountType
 	if discountType == "" {
 		discountType = models.DiscountNone
+	}
+	variants := make([]models.ProductVariant, 0, len(in.Variants))
+	for _, v := range in.Variants {
+		dt := v.DiscountType
+		if dt == "" {
+			dt = models.DiscountNone
+		}
+		packUnit := strings.TrimSpace(v.PackUnit)
+		unitSize := strings.TrimSpace(v.UnitSize)
+		if unitSize == "" {
+			unitSize = packUnit
+		}
+		variants = append(variants, models.ProductVariant{
+			ID:            strings.TrimSpace(v.ID),
+			PackUnit:      packUnit,
+			UnitSize:      unitSize,
+			SKU:           strings.TrimSpace(v.SKU),
+			MRP:           v.MRP,
+			DiscountType:  dt,
+			DiscountValue: v.DiscountValue,
+			StockQty:      v.StockQty,
+			IsDefault:     v.IsDefault,
+		})
 	}
 	p := models.Product{
 		SKU:           strings.TrimSpace(in.SKU),
@@ -66,14 +90,16 @@ func BuildProduct(in ProductInput) models.Product {
 		Description:   strings.TrimSpace(in.Description),
 		GSTSlab:       in.GSTSlab,
 		HSN:           strings.TrimSpace(in.HSN),
+		Variants:      variants,
 	}
 	p.ApplyPricing()
 	return p
 }
 
 type OrderLineInput struct {
-	Product models.Product
-	Qty     int
+	Product   models.Product
+	VariantID string
+	Qty       int
 }
 
 type OrderParams struct {
@@ -103,21 +129,43 @@ func BuildOrder(params OrderParams) (models.Order, error) {
 		if line.Qty <= 0 {
 			return models.Order{}, fmt.Errorf("quantity must be greater than zero")
 		}
-		if line.Product.StockQty < line.Qty {
+
+		sku := line.Product.SKU
+		packUnit := line.Product.PackUnit
+		mrp := line.Product.MRP
+		unitPrice := line.Product.SellingPrice
+		availStock := line.Product.StockQty
+		variantID := strings.TrimSpace(line.VariantID)
+
+		if len(line.Product.Variants) > 0 {
+			v, ok := line.Product.FindVariant(variantID)
+			if !ok {
+				return models.Order{}, fmt.Errorf("selected pack size not found for %s", line.Product.NameEn)
+			}
+			variantID = v.ID
+			sku = v.SKU
+			packUnit = v.PackUnit
+			mrp = v.MRP
+			unitPrice = v.SellingPrice
+			availStock = v.StockQty
+		}
+
+		if availStock < line.Qty {
 			return models.Order{}, fmt.Errorf("insufficient stock for %s", line.Product.NameEn)
 		}
-		lineTotal := math.Round(line.Product.SellingPrice*float64(line.Qty)*100) / 100
-		mrpTotal := math.Round(line.Product.MRP*float64(line.Qty)*100) / 100
+		lineTotal := math.Round(unitPrice*float64(line.Qty)*100) / 100
+		mrpTotal := math.Round(mrp*float64(line.Qty)*100) / 100
 
 		items = append(items, models.OrderItem{
 			ProductID: line.Product.ID,
-			SKU:       line.Product.SKU,
+			VariantID: variantID,
+			SKU:       sku,
 			NameEn:    line.Product.NameEn,
 			ImageURL:  line.Product.ImageURL,
-			PackUnit:  line.Product.PackUnit,
+			PackUnit:  packUnit,
 			Qty:       line.Qty,
-			MRP:       line.Product.MRP,
-			UnitPrice: line.Product.SellingPrice,
+			MRP:       mrp,
+			UnitPrice: unitPrice,
 			LineTotal: lineTotal,
 		})
 		itemCount += line.Qty
@@ -241,6 +289,23 @@ func ResolveProductForViewer(product models.Product, viewer ViewerContext, offer
 		product.DiscountPercent = int(math.Round(((product.MRP - effective) / product.MRP) * 100))
 	} else {
 		product.DiscountPercent = 0
+	}
+	if len(product.Variants) > 0 {
+		resolvedVars := make([]models.ProductVariant, len(product.Variants))
+		for i, v := range product.Variants {
+			v.BaseSellingPrice = v.SellingPrice
+			if chosen.PricingMode != models.OfferModeFixedPrice || v.IsDefault || len(product.Variants) == 1 {
+				v.SellingPrice = ComputeOfferPrice(v.MRP, chosen.PricingMode, chosen.Value)
+				v.WholesaleRate = v.SellingPrice
+				if v.MRP > 0 && v.SellingPrice < v.MRP {
+					v.DiscountPercent = int(math.Round(((v.MRP - v.SellingPrice) / v.MRP) * 100))
+				} else {
+					v.DiscountPercent = 0
+				}
+			}
+			resolvedVars[i] = v
+		}
+		product.Variants = resolvedVars
 	}
 	product.AppliedOfferScope = chosen.Scope
 	product.IsSpecialOffer = true

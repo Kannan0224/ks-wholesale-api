@@ -81,9 +81,11 @@ CREATE TABLE IF NOT EXISTS products (
     description      TEXT NOT NULL DEFAULT '',
     gst_slab         INT  NOT NULL DEFAULT 0,
     hsn              TEXT NOT NULL DEFAULT '',
+    variants         JSONB NOT NULL DEFAULT '[]'::jsonb,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE products ADD COLUMN IF NOT EXISTS variants JSONB NOT NULL DEFAULT '[]'::jsonb;
 CREATE INDEX IF NOT EXISTS idx_products_category_id ON products (category_id);
 CREATE INDEX IF NOT EXISTS idx_products_featured_stock ON products (featured, in_stock, updated_at DESC);
 
@@ -136,6 +138,7 @@ CREATE TABLE IF NOT EXISTS order_items (
     id         BIGSERIAL PRIMARY KEY,
     order_id   TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
     product_id TEXT REFERENCES products(id) ON DELETE SET NULL,
+    variant_id TEXT NOT NULL DEFAULT '',
     sku        TEXT NOT NULL,
     name_en    TEXT NOT NULL,
     image_url  TEXT NOT NULL DEFAULT '',
@@ -145,6 +148,7 @@ CREATE TABLE IF NOT EXISTS order_items (
     unit_price NUMERIC(10,2) NOT NULL,
     line_total NUMERIC(12,2) NOT NULL
 );
+ALTER TABLE order_items ADD COLUMN IF NOT EXISTS variant_id TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_order_items_order_id ON order_items (order_id);
 
 CREATE TABLE IF NOT EXISTS merchant_ledgers (
@@ -203,4 +207,21 @@ SELECT
 FROM users u
 WHERE (u.address <> '' OR u.city <> '')
   AND NOT EXISTS (SELECT 1 FROM user_addresses ua WHERE ua.user_id = u.id);
+`
+
+const refreshTokensSQL = `
+CREATE TABLE IF NOT EXISTS refresh_tokens (
+    id          TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    family_id   TEXT NOT NULL,
+    token_hash  TEXT NOT NULL UNIQUE,
+    expires_at  TIMESTAMPTZ NOT NULL,
+    revoked_at  TIMESTAMPTZ,
+    replaced_by TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_refresh_tokens_user_id ON refresh_tokens (user_id);
+CREATE INDEX IF NOT EXISTS idx_refresh_tokens_family_id ON refresh_tokens (family_id);
+CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires_at ON refresh_tokens (expires_at);
 `

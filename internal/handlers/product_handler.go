@@ -137,16 +137,28 @@ func (h *ProductHandler) GetByID(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"product": resolved})
 }
 
+type productVariantReq struct {
+	ID            string              `json:"id" binding:"max=64"`
+	PackUnit      string              `json:"packUnit" binding:"required,min=1,max=40"`
+	UnitSize      string              `json:"unitSize" binding:"max=40"`
+	SKU           string              `json:"sku" binding:"max=40"`
+	MRP           float64             `json:"mrp" binding:"required,gt=0"`
+	DiscountType  models.DiscountType `json:"discountType"`
+	DiscountValue float64             `json:"discountValue" binding:"gte=0"`
+	StockQty      int                 `json:"stockQty" binding:"gte=0,lte=1000000"`
+	IsDefault     bool                `json:"isDefault"`
+}
+
 type upsertProductRequest struct {
 	NameEn        string              `json:"nameEn" binding:"required,min=2,max=120"`
 	NameTa        string              `json:"nameTa"`
 	Brand         string              `json:"brand"`
 	Category      string              `json:"category" binding:"required"`
 	CategoryID    string              `json:"categoryId"`
-	PackUnit      string              `json:"packUnit" binding:"required"`
-	UnitSize      string              `json:"unitSize"`
+	PackUnit      string              `json:"packUnit" binding:"max=40"`
+	UnitSize      string              `json:"unitSize" binding:"max=40"`
 	SKU           string              `json:"sku"`
-	MRP           float64             `json:"mrp" binding:"required,gt=0"`
+	MRP           float64             `json:"mrp" binding:"gte=0"`
 	DiscountType  models.DiscountType `json:"discountType"`
 	DiscountValue float64             `json:"discountValue" binding:"gte=0"`
 	LabelText     string              `json:"labelText" binding:"max=40"`
@@ -157,28 +169,48 @@ type upsertProductRequest struct {
 	Description   string              `json:"description" binding:"max=1000"`
 	GSTSlab       int                 `json:"gstSlab" binding:"gte=0,lte=28"`
 	HSN           string              `json:"hsn" binding:"max=20"`
+	Variants      []productVariantReq `json:"variants" binding:"max=20"`
 }
 
-func (h *ProductHandler) Create(c *gin.Context) {
-	var req upsertProductRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid product fields: name, category, packUnit, mrp (>0), and imageUrl are required"})
-		return
-	}
+func buildProductInputFromReq(req upsertProductRequest, defaultBrand, defaultSKU string) (factory.ProductInput, string) {
 	if !isSafeImageURL(req.ImageURL) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "imageUrl must be an https://, http://, or /uploads/ path"})
-		return
+		return factory.ProductInput{}, "imageUrl must be an https://, http://, or /uploads/ path"
 	}
 
-	product := factory.BuildProduct(factory.ProductInput{
+	variants := make([]models.ProductVariant, 0, len(req.Variants))
+	if len(req.Variants) > 0 {
+		for _, v := range req.Variants {
+			pack := strings.TrimSpace(v.PackUnit)
+			if pack == "" || v.MRP <= 0 {
+				return factory.ProductInput{}, "each package size option requires a packUnit and mrp (>0)"
+			}
+			variants = append(variants, models.ProductVariant{
+				ID:            strings.TrimSpace(v.ID),
+				PackUnit:      pack,
+				UnitSize:      strings.TrimSpace(v.UnitSize),
+				SKU:           strings.TrimSpace(v.SKU),
+				MRP:           v.MRP,
+				DiscountType:  v.DiscountType,
+				DiscountValue: v.DiscountValue,
+				StockQty:      v.StockQty,
+				IsDefault:     v.IsDefault,
+			})
+		}
+	} else {
+		if strings.TrimSpace(req.PackUnit) == "" || req.MRP <= 0 {
+			return factory.ProductInput{}, "packUnit and mrp (>0) are required when no package size variants are provided"
+		}
+	}
+
+	return factory.ProductInput{
 		NameEn:        req.NameEn,
 		NameTa:        req.NameTa,
-		Brand:         defaultStr(req.Brand, "KS Selected"),
+		Brand:         defaultStr(req.Brand, defaultBrand),
 		Category:      req.Category,
 		CategoryID:    req.CategoryID,
 		PackUnit:      req.PackUnit,
 		UnitSize:      req.UnitSize,
-		SKU:           req.SKU,
+		SKU:           defaultStr(req.SKU, defaultSKU),
 		MRP:           req.MRP,
 		DiscountType:  req.DiscountType,
 		DiscountValue: req.DiscountValue,
@@ -190,8 +222,23 @@ func (h *ProductHandler) Create(c *gin.Context) {
 		Description:   req.Description,
 		GSTSlab:       req.GSTSlab,
 		HSN:           req.HSN,
-	})
+		Variants:      variants,
+	}, ""
+}
 
+func (h *ProductHandler) Create(c *gin.Context) {
+	var req upsertProductRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid product fields: name, category, imageUrl, and pack size / pricing are required"})
+		return
+	}
+	in, errMsg := buildProductInputFromReq(req, "KS Selected", "")
+	if errMsg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
+		return
+	}
+
+	product := factory.BuildProduct(in)
 	created, err := h.products.Create(product)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create product"})
@@ -216,32 +263,13 @@ func (h *ProductHandler) Update(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid product payload"})
 		return
 	}
-	if !isSafeImageURL(req.ImageURL) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "imageUrl must be an https://, http://, or /uploads/ path"})
+	in, errMsg := buildProductInputFromReq(req, existing.Brand, existing.SKU)
+	if errMsg != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMsg})
 		return
 	}
 
-	updated := factory.BuildProduct(factory.ProductInput{
-		NameEn:        req.NameEn,
-		NameTa:        req.NameTa,
-		Brand:         defaultStr(req.Brand, existing.Brand),
-		Category:      req.Category,
-		CategoryID:    req.CategoryID,
-		PackUnit:      req.PackUnit,
-		UnitSize:      req.UnitSize,
-		SKU:           defaultStr(req.SKU, existing.SKU),
-		MRP:           req.MRP,
-		DiscountType:  req.DiscountType,
-		DiscountValue: req.DiscountValue,
-		LabelText:     req.LabelText,
-		LabelColor:    req.LabelColor,
-		ImageURL:      req.ImageURL,
-		StockQty:      req.StockQty,
-		Featured:      req.Featured,
-		Description:   req.Description,
-		GSTSlab:       req.GSTSlab,
-		HSN:           req.HSN,
-	})
+	updated := factory.BuildProduct(in)
 	updated.ID = existing.ID
 
 	saved, err := h.products.Update(updated)
@@ -250,6 +278,18 @@ func (h *ProductHandler) Update(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"product": saved})
+}
+
+func (h *ProductHandler) Delete(c *gin.Context) {
+	if err := h.products.Delete(c.Param("id")); err != nil {
+		if err == repository.ErrNotFound {
+			c.JSON(http.StatusNotFound, gin.H{"error": "product not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete product"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"deleted": true})
 }
 
 // UploadImage safely validates MIME type via magic bytes and stores image files with random names.

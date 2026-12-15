@@ -20,6 +20,7 @@ type Config struct {
 	Env               string
 	JWTSecret         string
 	JWTTTL            time.Duration
+	RefreshTTL        time.Duration
 	CORSOrigin        string
 	UploadDir         string
 	StoreType         string // "postgres", "neon", "memory", or "file"
@@ -52,10 +53,21 @@ func Load() Config {
 		secret = generated
 	}
 
-	ttl := 12 * time.Hour
-	if rawTTL := strings.TrimSpace(os.Getenv("JWT_TTL")); rawTTL != "" {
+	ttl := 15 * time.Minute
+	if rawTTL := strings.TrimSpace(os.Getenv("ACCESS_TOKEN_TTL")); rawTTL != "" {
 		if parsed, err := time.ParseDuration(rawTTL); err == nil && parsed > 0 {
 			ttl = parsed
+		}
+	} else if rawJWT := strings.TrimSpace(os.Getenv("JWT_TTL")); rawJWT != "" {
+		if parsed, err := time.ParseDuration(rawJWT); err == nil && parsed > 0 {
+			ttl = parsed
+		}
+	}
+
+	refreshTTL := 30 * 24 * time.Hour
+	if rawRefreshTTL := strings.TrimSpace(os.Getenv("REFRESH_TOKEN_TTL")); rawRefreshTTL != "" {
+		if parsed, err := time.ParseDuration(rawRefreshTTL); err == nil && parsed > 0 {
+			refreshTTL = parsed
 		}
 	}
 
@@ -83,6 +95,7 @@ func Load() Config {
 		Env:               env,
 		JWTSecret:         secret,
 		JWTTTL:            ttl,
+		RefreshTTL:        refreshTTL,
 		CORSOrigin:        getEnv("CORS_ORIGIN", defaultCORS),
 		UploadDir:         getEnv("UPLOAD_DIR", "uploads"),
 		StoreType:         strings.ToLower(getEnv("STORE_TYPE", "postgres")),

@@ -48,10 +48,10 @@ func newWithDeps(cfg config.Config, repos repository.Repositories, mailSender ma
 
 	jwtMgr := auth.NewJWTManager(cfg.JWTSecret, cfg.JWTTTL)
 
-	authHandler := handlers.NewAuthHandler(repos.Users, repos.Merchants, repos.Addresses, mailSender, jwtMgr, cfg.Env)
+	authHandler := handlers.NewAuthHandler(repos.Users, repos.RefreshTokens, repos.Merchants, repos.Addresses, mailSender, jwtMgr, cfg.RefreshTTL, cfg.Env)
 	productHandler := handlers.NewProductHandler(repos.Products, repos.Categories, repos.Offers, cfg.UploadDir)
 	orderHandler := handlers.NewOrderHandler(repos.Orders, repos.Products, repos.Users, repos.Merchants, repos.Offers, repos.Addresses, orderNotifier)
-	merchantHandler := handlers.NewMerchantHandler(repos.Merchants, repos.Users)
+	merchantHandler := handlers.NewMerchantHandler(repos.Merchants, repos.Users, repos.Addresses)
 	offerHandler := handlers.NewOfferHandler(repos.Offers, repos.Products, repos.Merchants, repos.Users)
 	addressHandler := handlers.NewAddressHandler(repos.Addresses, repos.Users)
 
@@ -70,7 +70,7 @@ func newWithDeps(cfg config.Config, repos repository.Repositories, mailSender ma
 	}
 
 	v1 := r.Group("/api/v1")
-	v1.Use(middleware.RequestTimeout(cfg.RequestTimeout), apiLimiter.LimitByIP(cfg.Env))
+	v1.Use(middleware.RequestTimeout(cfg.RequestTimeout), middleware.OriginCSRFGuard(cfg.CORSOrigin), apiLimiter.LimitByIP(cfg.Env))
 	{
 		v1.GET("/health", func(c *gin.Context) {
 			if repos.HealthCheck != nil {
@@ -93,6 +93,9 @@ func newWithDeps(cfg config.Config, repos repository.Repositories, mailSender ma
 			authGroup.POST("/login", authVerifyLimiter.LimitByIP(cfg.Env), authHandler.Login)
 			authGroup.POST("/login-password", authVerifyLimiter.LimitByIP(cfg.Env), authHandler.LoginWithPassword)
 			authGroup.POST("/reset-password", authVerifyLimiter.LimitByIP(cfg.Env), authHandler.ResetPassword)
+			authGroup.POST("/refresh", authVerifyLimiter.LimitByIP(cfg.Env), authHandler.Refresh)
+			authGroup.POST("/session", authVerifyLimiter.LimitByIP(cfg.Env), authHandler.Session)
+			authGroup.POST("/logout", authHandler.Logout)
 		}
 
 		// Public catalog endpoints (OptionalAuth resolves persona/merchant special pricing when signed in)
@@ -133,6 +136,7 @@ func newWithDeps(cfg config.Config, repos repository.Repositories, mailSender ma
 
 				adminJSON.POST("/products", productHandler.Create)
 				adminJSON.PATCH("/products/:id", productHandler.Update)
+				adminJSON.DELETE("/products/:id", productHandler.Delete)
 
 				adminJSON.GET("/orders", orderHandler.ListAdminOrders)
 				adminJSON.POST("/orders", orderHandler.CreateAdminOrder)

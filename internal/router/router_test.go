@@ -86,6 +86,38 @@ func loginWithMailOTP(t *testing.T, h http.Handler, mailer *noopMailer, phone st
 	return loginAndGetToken(t, h, phone, mailer.code)
 }
 
+func extractCookie(t *testing.T, rec *httptest.ResponseRecorder, name string) *http.Cookie {
+	t.Helper()
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == name {
+			return c
+		}
+	}
+	t.Fatalf("missing cookie %q in response headers: %v", name, rec.Header())
+	return nil
+}
+
+func doJSONWithCookies(t *testing.T, h http.Handler, method, path string, cookies []*http.Cookie, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		if err := json.NewEncoder(&buf).Encode(body); err != nil {
+			t.Fatalf("encode body: %v", err)
+		}
+	}
+	req := httptest.NewRequest(method, path, &buf)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	for _, c := range cookies {
+		if c != nil {
+			req.AddCookie(c)
+		}
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
 func loginAndGetToken(t *testing.T, h http.Handler, phone, otp string) string {
 	t.Helper()
 	rec := doJSON(t, h, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
@@ -95,14 +127,11 @@ func loginAndGetToken(t *testing.T, h http.Handler, phone, otp string) string {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 login for %s, got %d: %s", phone, rec.Code, rec.Body.String())
 	}
-	var resp struct {
-		Token string      `json:"token"`
-		User  models.User `json:"user"`
+	accessCookie := extractCookie(t, rec, "ks_access_token")
+	if !accessCookie.HttpOnly {
+		t.Fatalf("expected ks_access_token to be HttpOnly")
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.Token == "" {
-		t.Fatalf("missing jwt token in login response: %s", rec.Body.String())
-	}
-	return resp.Token
+	return accessCookie.Value
 }
 
 func TestGuestBrowseAndCheckoutRequiresJWT(t *testing.T) {
@@ -151,15 +180,15 @@ func TestCustomerSignupAndCheckoutFlow(t *testing.T) {
 		t.Fatalf("signup failed: %d %s", signupRec.Code, signupRec.Body.String())
 	}
 	var signupResp struct {
-		Token string      `json:"token"`
-		User  models.User `json:"user"`
+		User models.User `json:"user"`
 	}
 	_ = json.Unmarshal(signupRec.Body.Bytes(), &signupResp)
 	if signupResp.User.Role != models.RoleUser {
 		t.Fatalf("expected role user, got %s", signupResp.User.Role)
 	}
+	signupToken := extractCookie(t, signupRec, "ks_access_token").Value
 
-	orderRec := doJSON(t, h, http.MethodPost, "/api/v1/orders", signupResp.Token, map[string]any{
+	orderRec := doJSON(t, h, http.MethodPost, "/api/v1/orders", signupToken, map[string]any{
 		"items":       []map[string]any{{"productId": "prod-001", "qty": 2}},
 		"paymentMode": "upi",
 	})
@@ -167,7 +196,7 @@ func TestCustomerSignupAndCheckoutFlow(t *testing.T) {
 		t.Fatalf("user order failed: %d %s", orderRec.Code, orderRec.Body.String())
 	}
 
-	adminForbidden := doJSON(t, h, http.MethodGet, "/api/v1/admin/merchants", signupResp.Token, nil)
+	adminForbidden := doJSON(t, h, http.MethodGet, "/api/v1/admin/merchants", signupToken, nil)
 	if adminForbidden.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 for user hitting admin endpoint, got %d", adminForbidden.Code)
 	}
@@ -305,13 +334,10 @@ func TestSecurityValidationAndInventoryBypassPrevention(t *testing.T) {
 		"password": "Password@123",
 		"otp":      mailMock.code,
 	})
-	var signupResp struct {
-		Token string `json:"token"`
-	}
-	_ = json.Unmarshal(signupRec.Body.Bytes(), &signupResp)
+	signupToken := extractCookie(t, signupRec, "ks_access_token").Value
 
 	// prod-001 has StockQty=50. Requesting 30 + 30 = 60 in one order must fail and keep stock intact.
-	dupRec := doJSON(t, h, http.MethodPost, "/api/v1/orders", signupResp.Token, map[string]any{
+	dupRec := doJSON(t, h, http.MethodPost, "/api/v1/orders", signupToken, map[string]any{
 		"items": []map[string]any{
 			{"productId": "prod-001", "qty": 30},
 			{"productId": "prod-001", "qty": 30},
@@ -323,7 +349,7 @@ func TestSecurityValidationAndInventoryBypassPrevention(t *testing.T) {
 	}
 
 	// Verify stock is still 50 by placing a valid order of 50.
-	validRec := doJSON(t, h, http.MethodPost, "/api/v1/orders", signupResp.Token, map[string]any{
+	validRec := doJSON(t, h, http.MethodPost, "/api/v1/orders", signupToken, map[string]any{
 		"items":       []map[string]any{{"productId": "prod-001", "qty": 50}},
 		"paymentMode": "upi",
 	})
@@ -571,11 +597,7 @@ func TestMultiAddressLifecycle(t *testing.T) {
 	if signupRec.Code != http.StatusCreated {
 		t.Fatalf("signup failed: %d %s", signupRec.Code, signupRec.Body.String())
 	}
-	var authResp struct {
-		Token string `json:"token"`
-	}
-	_ = json.Unmarshal(signupRec.Body.Bytes(), &authResp)
-	token := authResp.Token
+	token := extractCookie(t, signupRec, "ks_access_token").Value
 
 	// 1. Signup auto-creates Primary default address.
 	listRec := doJSON(t, h, http.MethodGet, "/api/v1/addresses", token, nil)
@@ -696,8 +718,7 @@ func TestGmailOTPAndPasswordAuthFlow(t *testing.T) {
 		t.Fatalf("signup failed: %d %s", signupRec.Code, signupRec.Body.String())
 	}
 	var signupResp struct {
-		User  models.User `json:"user"`
-		Token string      `json:"token"`
+		User models.User `json:"user"`
 	}
 	_ = json.Unmarshal(signupRec.Body.Bytes(), &signupResp)
 	if !signupResp.User.EmailVerified || !signupResp.User.HasPassword {
@@ -767,13 +788,10 @@ func TestGmailOTPAndPasswordAuthFlow(t *testing.T) {
 	if loginNewPw.Code != http.StatusOK {
 		t.Fatalf("login with reset password failed: %d %s", loginNewPw.Code, loginNewPw.Body.String())
 	}
-	var pwResp struct {
-		Token string `json:"token"`
-	}
-	_ = json.Unmarshal(loginNewPw.Body.Bytes(), &pwResp)
+	pwToken := extractCookie(t, loginNewPw, "ks_access_token").Value
 
 	// 6. Authenticated password change.
-	chgRec := doJSON(t, h, http.MethodPatch, "/api/v1/auth/password", pwResp.Token, map[string]string{
+	chgRec := doJSON(t, h, http.MethodPatch, "/api/v1/auth/password", pwToken, map[string]string{
 		"currentPassword": "ResetPass@2026",
 		"newPassword":     "FinalPass@2026",
 	})
@@ -846,5 +864,361 @@ func TestBoundedMailerTimeoutAndRateLimiting(t *testing.T) {
 	}
 	if !got429 || retryAfter == "" {
 		t.Fatalf("expected 429 Too Many Requests with Retry-After after repeated OTP requests (got429=%v retryAfter=%q)", got429, retryAfter)
+	}
+}
+
+func TestHttpOnlyCookiesAndRefreshTokenRotation(t *testing.T) {
+	h, mailMock := setupTestServer(t)
+
+	otpRec := doJSON(t, h, http.MethodPost, "/api/v1/auth/send-otp", "", map[string]string{
+		"phone":   "9876543210",
+		"purpose": "login",
+	})
+	if otpRec.Code != http.StatusOK {
+		t.Fatalf("send-otp failed: %d %s", otpRec.Code, otpRec.Body.String())
+	}
+
+	loginRec := doJSON(t, h, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
+		"phone": "9876543210",
+		"otp":   mailMock.code,
+	})
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login failed: %d %s", loginRec.Code, loginRec.Body.String())
+	}
+
+	// Ensure JWT is NOT leaked in JSON response body.
+	var rawBody map[string]any
+	if err := json.Unmarshal(loginRec.Body.Bytes(), &rawBody); err != nil {
+		t.Fatalf("decode login response: %v", err)
+	}
+	if _, leaked := rawBody["token"]; leaked {
+		t.Fatalf("expected JWT token not to be returned in JSON body when using HttpOnly cookies")
+	}
+
+	accessCookie := extractCookie(t, loginRec, "ks_access_token")
+	refreshCookie := extractCookie(t, loginRec, "ks_refresh_token")
+	if !accessCookie.HttpOnly || accessCookie.Path != "/api/v1" {
+		t.Fatalf("unexpected access cookie attrs: %+v", accessCookie)
+	}
+	if !refreshCookie.HttpOnly || refreshCookie.Path != "/api/v1/auth" {
+		t.Fatalf("unexpected refresh cookie attrs: %+v", refreshCookie)
+	}
+
+	// Authenticated request succeeds using HttpOnly access cookie alone (no Bearer header).
+	meRec := doJSONWithCookies(t, h, http.MethodGet, "/api/v1/auth/me", []*http.Cookie{accessCookie}, nil)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 /auth/me via HttpOnly cookie, got %d: %s", meRec.Code, meRec.Body.String())
+	}
+
+	// Mutating cookie request without X-Requested-With CSRF header is blocked.
+	csrfReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/refresh", nil)
+	csrfReq.AddCookie(refreshCookie)
+	csrfRec := httptest.NewRecorder()
+	h.ServeHTTP(csrfRec, csrfReq)
+	if csrfRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 missing CSRF protection header, got %d", csrfRec.Code)
+	}
+
+	// Valid POST /auth/refresh rotates refresh token and issues new HttpOnly cookies.
+	refreshRec := doJSONWithCookies(t, h, http.MethodPost, "/api/v1/auth/refresh", []*http.Cookie{refreshCookie}, nil)
+	if refreshRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 refresh, got %d: %s", refreshRec.Code, refreshRec.Body.String())
+	}
+	rotatedRefresh := extractCookie(t, refreshRec, "ks_refresh_token")
+	if rotatedRefresh.Value == refreshCookie.Value {
+		t.Fatalf("expected refresh token rotation to produce a new token")
+	}
+
+	// Replay of the old refresh token triggers reuse detection and revokes the entire token family.
+	replayRec := doJSONWithCookies(t, h, http.MethodPost, "/api/v1/auth/refresh", []*http.Cookie{refreshCookie}, nil)
+	if replayRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on refresh token replay, got %d", replayRec.Code)
+	}
+	afterRevokeRec := doJSONWithCookies(t, h, http.MethodPost, "/api/v1/auth/refresh", []*http.Cookie{rotatedRefresh}, nil)
+	if afterRevokeRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after token family revocation, got %d", afterRevokeRec.Code)
+	}
+
+	// Guest POST /auth/session returns 200 { authenticated: false } without 401 noise.
+	guestSession := doJSONWithCookies(t, h, http.MethodPost, "/api/v1/auth/session", nil, nil)
+	if guestSession.Code != http.StatusOK {
+		t.Fatalf("expected 200 on guest /auth/session, got %d: %s", guestSession.Code, guestSession.Body.String())
+	}
+	var guestPayload struct {
+		Authenticated bool `json:"authenticated"`
+	}
+	_ = json.Unmarshal(guestSession.Body.Bytes(), &guestPayload)
+	if guestPayload.Authenticated {
+		t.Fatalf("expected unauthenticated guest session")
+	}
+
+	// Fresh login -> POST /auth/session restores authenticated user when access cookie expired/omitted -> Logout revokes & clears.
+	otp2 := doJSON(t, h, http.MethodPost, "/api/v1/auth/send-otp", "", map[string]string{
+		"phone":   "9876543210",
+		"purpose": "login",
+	})
+	if otp2.Code != http.StatusOK {
+		t.Fatalf("send-otp 2 failed: %d", otp2.Code)
+	}
+	login2 := doJSON(t, h, http.MethodPost, "/api/v1/auth/login", "", map[string]string{
+		"phone": "9876543210",
+		"otp":   mailMock.code,
+	})
+	if login2.Code != http.StatusOK {
+		t.Fatalf("login 2 failed: %d", login2.Code)
+	}
+	rt2 := extractCookie(t, login2, "ks_refresh_token")
+
+	restored := doJSONWithCookies(t, h, http.MethodPost, "/api/v1/auth/session", []*http.Cookie{rt2}, nil)
+	if restored.Code != http.StatusOK {
+		t.Fatalf("expected 200 /auth/session restore, got %d", restored.Code)
+	}
+	var restoredPayload struct {
+		Authenticated bool        `json:"authenticated"`
+		User          models.User `json:"user"`
+	}
+	_ = json.Unmarshal(restored.Body.Bytes(), &restoredPayload)
+	if !restoredPayload.Authenticated || restoredPayload.User.Phone != "9876543210" {
+		t.Fatalf("expected restored authenticated user, got %+v", restoredPayload)
+	}
+	rt2Rotated := extractCookie(t, restored, "ks_refresh_token")
+
+	logoutRec := doJSONWithCookies(t, h, http.MethodPost, "/api/v1/auth/logout", []*http.Cookie{rt2Rotated}, nil)
+	if logoutRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 logout, got %d", logoutRec.Code)
+	}
+	clearedAccess := extractCookie(t, logoutRec, "ks_access_token")
+	clearedRefresh := extractCookie(t, logoutRec, "ks_refresh_token")
+	if clearedAccess.MaxAge != -1 || clearedRefresh.MaxAge != -1 {
+		t.Fatalf("expected logout to clear both cookies (MaxAge=-1), got access=%d refresh=%d", clearedAccess.MaxAge, clearedRefresh.MaxAge)
+	}
+
+	afterLogoutRefresh := doJSONWithCookies(t, h, http.MethodPost, "/api/v1/auth/refresh", []*http.Cookie{rt2Rotated}, nil)
+	if afterLogoutRefresh.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after logout revoked refresh token, got %d", afterLogoutRefresh.Code)
+	}
+}
+
+func TestAdminCreateMerchantWithUserCredentialsAndAddress(t *testing.T) {
+	h, mailMock := setupTestServer(t)
+	adminToken := loginWithMailOTP(t, h, mailMock, "9999999999")
+
+	// Existing admin/merchant phone must conflict without disclosing account role.
+	adminPhoneConflict := doJSON(t, h, http.MethodPost, "/api/v1/admin/merchants", adminToken, map[string]any{
+		"businessName": "Admin Phone Probe",
+		"ownerName":    "Probe User",
+		"phone":        "9999999999",
+		"email":        "probe.mart@example.com",
+		"city":         "Madurai",
+		"creditLimit":  10000,
+		"openingDebt":  0,
+	})
+	if adminPhoneConflict.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for existing phone, got %d: %s", adminPhoneConflict.Code, adminPhoneConflict.Body.String())
+	}
+	var adminConflictErr struct {
+		Error string `json:"error"`
+	}
+	_ = json.Unmarshal(adminPhoneConflict.Body.Bytes(), &adminConflictErr)
+	if adminConflictErr.Error != "mobile number already exists" {
+		t.Fatalf("expected non-enumerating conflict message, got %q", adminConflictErr.Error)
+	}
+
+	// Existing customer email should conflict cleanly BEFORE creating an orphan merchant record.
+	conflictRec := doJSON(t, h, http.MethodPost, "/api/v1/admin/merchants", adminToken, map[string]any{
+		"businessName": "Conflict Mart",
+		"ownerName":    "Ramesh K",
+		"phone":        "9876511122",
+		"email":        "user@example.com",
+		"password":     "Merchant@123",
+		"address":      "12 West Masi Street",
+		"city":         "Madurai",
+		"state":        "Tamil Nadu",
+		"country":      "India",
+		"pincode":      "625001",
+		"creditLimit":  50000,
+		"openingDebt":  0,
+	})
+	if conflictRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for duplicate email, got %d: %s", conflictRec.Code, conflictRec.Body.String())
+	}
+	listRec := doJSON(t, h, http.MethodGet, "/api/v1/admin/merchants?q=9876511122", adminToken, nil)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 admin merchants list, got %d", listRec.Code)
+	}
+	var listPayload struct {
+		Total int `json:"total"`
+	}
+	_ = json.Unmarshal(listRec.Body.Bytes(), &listPayload)
+	if listPayload.Total != 0 {
+		t.Fatalf("expected no orphan merchant created after email conflict, got total=%d", listPayload.Total)
+	}
+
+	// Admin creates a new merchant with login credentials + delivery address.
+	createRec := doJSON(t, h, http.MethodPost, "/api/v1/admin/merchants", adminToken, map[string]any{
+		"businessName": "Lakshmi Provision Mart",
+		"ownerName":    "Lakshmi Narayanan",
+		"phone":        "9876511122",
+		"email":        "lakshmi.mart@example.com",
+		"password":     "Merchant@123",
+		"address":      "48 South Avani Moola Street",
+		"city":         "Madurai",
+		"state":        "Tamil Nadu",
+		"country":      "India",
+		"pincode":      "625001",
+		"creditLimit":  120000,
+		"openingDebt":  5000,
+		"notes":        "Initial credit setup",
+	})
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 create merchant, got %d: %s", createRec.Code, createRec.Body.String())
+	}
+	var createPayload struct {
+		Merchant models.Merchant `json:"merchant"`
+		User     models.User     `json:"user"`
+	}
+	if err := json.Unmarshal(createRec.Body.Bytes(), &createPayload); err != nil {
+		t.Fatalf("unmarshal create merchant response: %v", err)
+	}
+	if createPayload.User.AccountType != models.AccountTypeMerchant || !createPayload.User.HasPassword {
+		t.Fatalf("expected merchant user with password, got %+v", createPayload.User)
+	}
+
+	// New merchant logs in immediately with email/phone + password.
+	loginRec := doJSON(t, h, http.MethodPost, "/api/v1/auth/login-password", "", map[string]string{
+		"identifier": "lakshmi.mart@example.com",
+		"password":   "Merchant@123",
+	})
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 merchant password login, got %d: %s", loginRec.Code, loginRec.Body.String())
+	}
+	var loginPayload struct {
+		User     models.User             `json:"user"`
+		Merchant *models.MerchantSummary `json:"merchant"`
+	}
+	_ = json.Unmarshal(loginRec.Body.Bytes(), &loginPayload)
+	if loginPayload.User.AccountType != models.AccountTypeMerchant || loginPayload.Merchant == nil || loginPayload.Merchant.ID != createPayload.Merchant.ID {
+		t.Fatalf("expected merchant session on login, got user=%+v merchant=%+v", loginPayload.User, loginPayload.Merchant)
+	}
+
+	accessCookie := extractCookie(t, loginRec, "ks_access_token")
+	addrRec := doJSONWithCookies(t, h, http.MethodGet, "/api/v1/addresses", []*http.Cookie{accessCookie}, nil)
+	if addrRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 addresses, got %d: %s", addrRec.Code, addrRec.Body.String())
+	}
+	var addrPayload struct {
+		Items []models.UserAddress `json:"items"`
+	}
+	_ = json.Unmarshal(addrRec.Body.Bytes(), &addrPayload)
+	if len(addrPayload.Items) != 1 || addrPayload.Items[0].AddressLine != "48 South Avani Moola Street" || !addrPayload.Items[0].IsDefault {
+		t.Fatalf("expected seeded default Store delivery address, got %+v", addrPayload.Items)
+	}
+
+	// New merchant can also request Gmail OTP login without "no email address" error.
+	otpRec := doJSON(t, h, http.MethodPost, "/api/v1/auth/send-otp", "", map[string]string{
+		"phone":   "9876511122",
+		"purpose": "login",
+	})
+	if otpRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 send-otp for newly created merchant, got %d: %s", otpRec.Code, otpRec.Body.String())
+	}
+}
+
+func TestProductPackVariantsOrderAndDelete(t *testing.T) {
+	h, mailMock := setupTestServer(t)
+	adminToken := loginWithMailOTP(t, h, mailMock, "9999999999")
+	userToken := loginWithMailOTP(t, h, mailMock, "9876543210")
+
+	// 1. Admin creates a product with Amazon/Flipkart-style pack size variants (100g, 200g, 1 Ton).
+	createRec := doJSON(t, h, http.MethodPost, "/api/v1/admin/products", adminToken, map[string]any{
+		"nameEn":   "Salem Turmeric Powder",
+		"brand":    "Jivena Gold",
+		"category": "Salt & Spices",
+		"imageUrl": "https://example.com/turmeric.jpg",
+		"variants": []map[string]any{
+			{
+				"packUnit":      "100g",
+				"mrp":           40,
+				"discountType":  "percent",
+				"discountValue": 10,
+				"stockQty":      25,
+				"isDefault":     true,
+			},
+			{
+				"packUnit":      "200g",
+				"mrp":           75,
+				"discountType":  "flat",
+				"discountValue": 5,
+				"stockQty":      15,
+			},
+			{
+				"packUnit":      "1 Ton",
+				"mrp":           260000,
+				"discountType":  "percent",
+				"discountValue": 10,
+				"stockQty":      3,
+			},
+		},
+	})
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 create multi-pack product, got %d: %s", createRec.Code, createRec.Body.String())
+	}
+	var createPayload struct {
+		Product models.Product `json:"product"`
+	}
+	_ = json.Unmarshal(createRec.Body.Bytes(), &createPayload)
+	prod := createPayload.Product
+	if len(prod.Variants) != 3 || prod.PackUnit != "100g" || prod.SellingPrice != 36 || prod.StockQty != 43 {
+		t.Fatalf("unexpected variant product summary: pack=%s price=%v stock=%d variants=%+v", prod.PackUnit, prod.SellingPrice, prod.StockQty, prod.Variants)
+	}
+	if prod.Variants[2].SellingPrice != 234000 {
+		t.Fatalf("expected 1 Ton sellingPrice 234000, got %v", prod.Variants[2].SellingPrice)
+	}
+
+	// 2. Customer buys both 100g (qty 2) and 1 Ton (qty 1) in a single order.
+	ordRec := doJSON(t, h, http.MethodPost, "/api/v1/orders", userToken, map[string]any{
+		"paymentMode":  "cod",
+		"dispatchSlot": "Morning",
+		"items": []map[string]any{
+			{"productId": prod.ID, "variantId": prod.Variants[0].ID, "qty": 2},
+			{"productId": prod.ID, "variantId": prod.Variants[2].ID, "qty": 1},
+		},
+	})
+	if ordRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 variant order, got %d: %s", ordRec.Code, ordRec.Body.String())
+	}
+	var ordPayload struct {
+		Order models.Order `json:"order"`
+	}
+	_ = json.Unmarshal(ordRec.Body.Bytes(), &ordPayload)
+	if len(ordPayload.Order.Items) != 2 || ordPayload.Order.Total != 234072 {
+		t.Fatalf("unexpected variant order items/total: items=%+v total=%v", ordPayload.Order.Items, ordPayload.Order.Total)
+	}
+
+	// Verify per-variant stock deduction (100g: 25->23, 200g: 15, 1 Ton: 3->2).
+	getRec := doJSON(t, h, http.MethodGet, "/api/v1/products/"+prod.ID, "", nil)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 get product, got %d", getRec.Code)
+	}
+	var getPayload struct {
+		Product models.Product `json:"product"`
+	}
+	_ = json.Unmarshal(getRec.Body.Bytes(), &getPayload)
+	if getPayload.Product.Variants[0].StockQty != 23 || getPayload.Product.Variants[2].StockQty != 2 {
+		t.Fatalf("unexpected stock after variant order: %+v", getPayload.Product.Variants)
+	}
+
+	// 3. Admin deletes product cleanly.
+	delRec := doJSON(t, h, http.MethodDelete, "/api/v1/admin/products/"+prod.ID, adminToken, nil)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 delete product, got %d: %s", delRec.Code, delRec.Body.String())
+	}
+	afterDelGet := doJSON(t, h, http.MethodGet, "/api/v1/products/"+prod.ID, "", nil)
+	if afterDelGet.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 after delete, got %d", afterDelGet.Code)
+	}
+	delAgain := doJSON(t, h, http.MethodDelete, "/api/v1/admin/products/"+prod.ID, adminToken, nil)
+	if delAgain.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on second delete, got %d", delAgain.Code)
 	}
 }

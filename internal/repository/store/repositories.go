@@ -1,6 +1,7 @@
 package store
 
 import (
+	"fmt"
 	"math"
 	"sort"
 	"strings"
@@ -16,13 +17,15 @@ type ProductRepo struct{ ds *DataStore }
 type OrderRepo struct{ ds *DataStore }
 type MerchantRepo struct{ ds *DataStore }
 type OfferRepo struct{ ds *DataStore }
+type RefreshTokenRepo struct{ ds *DataStore }
 
-func NewCategoryRepo(ds *DataStore) *CategoryRepo { return &CategoryRepo{ds: ds} }
-func NewUserRepo(ds *DataStore) *UserRepo         { return &UserRepo{ds: ds} }
-func NewProductRepo(ds *DataStore) *ProductRepo   { return &ProductRepo{ds: ds} }
-func NewOrderRepo(ds *DataStore) *OrderRepo       { return &OrderRepo{ds: ds} }
-func NewMerchantRepo(ds *DataStore) *MerchantRepo { return &MerchantRepo{ds: ds} }
-func NewOfferRepo(ds *DataStore) *OfferRepo       { return &OfferRepo{ds: ds} }
+func NewCategoryRepo(ds *DataStore) *CategoryRepo         { return &CategoryRepo{ds: ds} }
+func NewUserRepo(ds *DataStore) *UserRepo                 { return &UserRepo{ds: ds} }
+func NewProductRepo(ds *DataStore) *ProductRepo           { return &ProductRepo{ds: ds} }
+func NewOrderRepo(ds *DataStore) *OrderRepo               { return &OrderRepo{ds: ds} }
+func NewMerchantRepo(ds *DataStore) *MerchantRepo         { return &MerchantRepo{ds: ds} }
+func NewOfferRepo(ds *DataStore) *OfferRepo               { return &OfferRepo{ds: ds} }
+func NewRefreshTokenRepo(ds *DataStore) *RefreshTokenRepo { return &RefreshTokenRepo{ds: ds} }
 
 // --- CategoryRepository ---
 
@@ -212,6 +215,15 @@ func (r *UserRepo) DeleteOTP(phone string) error {
 
 // --- ProductRepository ---
 
+func cloneProduct(p models.Product) models.Product {
+	if len(p.Variants) > 0 {
+		v := make([]models.ProductVariant, len(p.Variants))
+		copy(v, p.Variants)
+		p.Variants = v
+	}
+	return p
+}
+
 func (r *ProductRepo) List(filter repository.ProductFilter) ([]models.Product, error) {
 	r.ds.mu.RLock()
 	defer r.ds.mu.RUnlock()
@@ -242,7 +254,7 @@ func (r *ProductRepo) List(filter repository.ProductFilter) ([]models.Product, e
 				continue
 			}
 		}
-		out = append(out, p)
+		out = append(out, cloneProduct(p))
 	}
 
 	switch filter.SortBy {
@@ -264,10 +276,41 @@ func (r *ProductRepo) FindByID(id string) (models.Product, error) {
 	defer r.ds.mu.RUnlock()
 	for _, p := range r.ds.products {
 		if p.ID == id {
-			return p, nil
+			return cloneProduct(p), nil
 		}
 	}
 	return models.Product{}, repository.ErrNotFound
+}
+
+func ensureStoreVariantIdentities(product *models.Product) {
+	for i := range product.Variants {
+		if strings.TrimSpace(product.Variants[i].ID) == "" {
+			product.Variants[i].ID = newID("var")
+		}
+		if strings.TrimSpace(product.Variants[i].SKU) == "" {
+			product.Variants[i].SKU = fmt.Sprintf("%s-V%d", product.SKU, i+1)
+		}
+	}
+}
+
+func findStoreVariantIndex(variants []models.ProductVariant, variantID string) int {
+	if len(variants) == 0 {
+		return -1
+	}
+	if variantID == "" {
+		for i, v := range variants {
+			if v.IsDefault {
+				return i
+			}
+		}
+		return 0
+	}
+	for i, v := range variants {
+		if v.ID == variantID {
+			return i
+		}
+	}
+	return -1
 }
 
 func (r *ProductRepo) Create(product models.Product) (models.Product, error) {
@@ -282,6 +325,7 @@ func (r *ProductRepo) Create(product models.Product) (models.Product, error) {
 	}
 	product.CreatedAt = now
 	product.UpdatedAt = now
+	ensureStoreVariantIdentities(&product)
 	product.ApplyPricing()
 	r.ds.products = append([]models.Product{product}, r.ds.products...)
 	_ = r.ds.saveToDiskLocked()
@@ -295,6 +339,7 @@ func (r *ProductRepo) Update(product models.Product) (models.Product, error) {
 		if existing.ID == product.ID {
 			product.CreatedAt = existing.CreatedAt
 			product.UpdatedAt = time.Now().UTC()
+			ensureStoreVariantIdentities(&product)
 			product.ApplyPricing()
 			r.ds.products[i] = product
 			_ = r.ds.saveToDiskLocked()
@@ -304,7 +349,28 @@ func (r *ProductRepo) Update(product models.Product) (models.Product, error) {
 	return models.Product{}, repository.ErrNotFound
 }
 
+func (r *ProductRepo) Delete(id string) error {
+	r.ds.mu.Lock()
+	defer r.ds.mu.Unlock()
+	for i, existing := range r.ds.products {
+		if existing.ID == id {
+			r.ds.products = append(r.ds.products[:i], r.ds.products[i+1:]...)
+			_ = r.ds.saveToDiskLocked()
+			return nil
+		}
+	}
+	return repository.ErrNotFound
+}
+
 func (r *ProductRepo) ReserveStock(id string, qty int) (models.Product, error) {
+	return r.ReserveVariantStock(id, "", qty)
+}
+
+func (r *ProductRepo) ReleaseStock(id string, qty int) error {
+	return r.ReleaseVariantStock(id, "", qty)
+}
+
+func (r *ProductRepo) ReserveVariantStock(id, variantID string, qty int) (models.Product, error) {
 	if qty <= 0 {
 		return models.Product{}, repository.ErrInvalidAmount
 	}
@@ -312,21 +378,42 @@ func (r *ProductRepo) ReserveStock(id string, qty int) (models.Product, error) {
 	defer r.ds.mu.Unlock()
 	for i, existing := range r.ds.products {
 		if existing.ID == id {
-			if existing.StockQty < qty {
+			if len(existing.Variants) == 0 {
+				if variantID != "" {
+					return models.Product{}, repository.ErrNotFound
+				}
+				if existing.StockQty < qty {
+					return models.Product{}, repository.ErrInsufficientStock
+				}
+				existing.StockQty -= qty
+				existing.InStock = existing.StockQty > 0
+				existing.UpdatedAt = time.Now().UTC()
+				r.ds.products[i] = existing
+				_ = r.ds.saveToDiskLocked()
+				return existing, nil
+			}
+			variants := append([]models.ProductVariant(nil), existing.Variants...)
+			idx := findStoreVariantIndex(variants, variantID)
+			if idx == -1 {
+				return models.Product{}, repository.ErrNotFound
+			}
+			if variants[idx].StockQty < qty {
 				return models.Product{}, repository.ErrInsufficientStock
 			}
-			existing.StockQty -= qty
-			existing.InStock = existing.StockQty > 0
+			variants[idx].StockQty -= qty
+			variants[idx].InStock = variants[idx].StockQty > 0
+			existing.Variants = variants
+			existing.ApplyPricing()
 			existing.UpdatedAt = time.Now().UTC()
 			r.ds.products[i] = existing
 			_ = r.ds.saveToDiskLocked()
-			return existing, nil
+			return cloneProduct(existing), nil
 		}
 	}
 	return models.Product{}, repository.ErrNotFound
 }
 
-func (r *ProductRepo) ReleaseStock(id string, qty int) error {
+func (r *ProductRepo) ReleaseVariantStock(id, variantID string, qty int) error {
 	if qty <= 0 {
 		return nil
 	}
@@ -334,8 +421,23 @@ func (r *ProductRepo) ReleaseStock(id string, qty int) error {
 	defer r.ds.mu.Unlock()
 	for i, existing := range r.ds.products {
 		if existing.ID == id {
-			existing.StockQty += qty
-			existing.InStock = existing.StockQty > 0
+			if len(existing.Variants) == 0 {
+				existing.StockQty += qty
+				existing.InStock = existing.StockQty > 0
+				existing.UpdatedAt = time.Now().UTC()
+				r.ds.products[i] = existing
+				_ = r.ds.saveToDiskLocked()
+				return nil
+			}
+			variants := append([]models.ProductVariant(nil), existing.Variants...)
+			idx := findStoreVariantIndex(variants, variantID)
+			if idx == -1 {
+				return repository.ErrNotFound
+			}
+			variants[idx].StockQty += qty
+			variants[idx].InStock = variants[idx].StockQty > 0
+			existing.Variants = variants
+			existing.ApplyPricing()
 			existing.UpdatedAt = time.Now().UTC()
 			r.ds.products[i] = existing
 			_ = r.ds.saveToDiskLocked()
@@ -722,4 +824,92 @@ func (r *OfferRepo) Delete(id string) error {
 		}
 	}
 	return repository.ErrNotFound
+}
+
+// --- RefreshTokenRepository ---
+
+func (r *RefreshTokenRepo) Create(rec repository.RefreshTokenRecord) error {
+	r.ds.mu.Lock()
+	defer r.ds.mu.Unlock()
+	if rec.ID == "" {
+		rec.ID = newID("rt")
+	}
+	if rec.FamilyID == "" {
+		rec.FamilyID = newID("rtf")
+	}
+	if rec.CreatedAt.IsZero() {
+		rec.CreatedAt = time.Now().UTC()
+	}
+	for _, existing := range r.ds.refreshTokens {
+		if existing.TokenHash == rec.TokenHash {
+			return repository.ErrAlreadyExists
+		}
+	}
+	r.ds.refreshTokens = append(r.ds.refreshTokens, rec)
+	_ = r.ds.saveToDiskLocked()
+	return nil
+}
+
+func (r *RefreshTokenRepo) FindByTokenHash(tokenHash string) (repository.RefreshTokenRecord, error) {
+	r.ds.mu.RLock()
+	defer r.ds.mu.RUnlock()
+	for _, rec := range r.ds.refreshTokens {
+		if rec.TokenHash == tokenHash {
+			return rec, nil
+		}
+	}
+	return repository.RefreshTokenRecord{}, repository.ErrNotFound
+}
+
+func (r *RefreshTokenRepo) Rotate(oldID string, replacement repository.RefreshTokenRecord) error {
+	r.ds.mu.Lock()
+	defer r.ds.mu.Unlock()
+	now := time.Now().UTC()
+	if replacement.ID == "" {
+		replacement.ID = newID("rt")
+	}
+	if replacement.CreatedAt.IsZero() {
+		replacement.CreatedAt = now
+	}
+	for i := range r.ds.refreshTokens {
+		if r.ds.refreshTokens[i].ID == oldID {
+			if r.ds.refreshTokens[i].RevokedAt != nil || !r.ds.refreshTokens[i].ExpiresAt.After(now) {
+				return repository.ErrNotFound
+			}
+			r.ds.refreshTokens[i].RevokedAt = &now
+			r.ds.refreshTokens[i].ReplacedBy = replacement.ID
+			r.ds.refreshTokens = append(r.ds.refreshTokens, replacement)
+			_ = r.ds.saveToDiskLocked()
+			return nil
+		}
+	}
+	return repository.ErrNotFound
+}
+
+func (r *RefreshTokenRepo) RevokeFamily(familyID string) error {
+	r.ds.mu.Lock()
+	defer r.ds.mu.Unlock()
+	now := time.Now().UTC()
+	for i := range r.ds.refreshTokens {
+		if r.ds.refreshTokens[i].FamilyID == familyID && r.ds.refreshTokens[i].RevokedAt == nil {
+			t := now
+			r.ds.refreshTokens[i].RevokedAt = &t
+		}
+	}
+	_ = r.ds.saveToDiskLocked()
+	return nil
+}
+
+func (r *RefreshTokenRepo) RevokeAllForUser(userID string) error {
+	r.ds.mu.Lock()
+	defer r.ds.mu.Unlock()
+	now := time.Now().UTC()
+	for i := range r.ds.refreshTokens {
+		if r.ds.refreshTokens[i].UserID == userID && r.ds.refreshTokens[i].RevokedAt == nil {
+			t := now
+			r.ds.refreshTokens[i].RevokedAt = &t
+		}
+	}
+	_ = r.ds.saveToDiskLocked()
+	return nil
 }

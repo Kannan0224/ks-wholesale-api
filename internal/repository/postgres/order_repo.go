@@ -58,7 +58,7 @@ func (r *OrderRepo) loadItemsForOrders(ctx context.Context, orders []models.Orde
 	}
 
 	rows, err := r.pool.Query(ctx, `
-		SELECT order_id, product_id, sku, name_en, image_url, pack_unit, qty, mrp, unit_price, line_total
+		SELECT order_id, product_id, variant_id, sku, name_en, image_url, pack_unit, qty, mrp, unit_price, line_total
 		FROM order_items
 		WHERE order_id = ANY($1)
 		ORDER BY id ASC
@@ -72,7 +72,7 @@ func (r *OrderRepo) loadItemsForOrders(ctx context.Context, orders []models.Orde
 		var orderID string
 		var prodID sql.NullString
 		var it models.OrderItem
-		if err := rows.Scan(&orderID, &prodID, &it.SKU, &it.NameEn, &it.ImageURL, &it.PackUnit, &it.Qty, &it.MRP, &it.UnitPrice, &it.LineTotal); err != nil {
+		if err := rows.Scan(&orderID, &prodID, &it.VariantID, &it.SKU, &it.NameEn, &it.ImageURL, &it.PackUnit, &it.Qty, &it.MRP, &it.UnitPrice, &it.LineTotal); err != nil {
 			return err
 		}
 		it.ProductID = fromNullStr(prodID)
@@ -210,10 +210,10 @@ func (r *OrderRepo) Create(order models.Order) (models.Order, error) {
 
 	for _, it := range order.Items {
 		_, err = tx.Exec(ctx, `
-			INSERT INTO order_items (order_id, product_id, sku, name_en, image_url, pack_unit, qty, mrp, unit_price, line_total)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			INSERT INTO order_items (order_id, product_id, variant_id, sku, name_en, image_url, pack_unit, qty, mrp, unit_price, line_total)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		`,
-			order.ID, nullableStr(it.ProductID), it.SKU, it.NameEn, it.ImageURL,
+			order.ID, nullableStr(it.ProductID), it.VariantID, it.SKU, it.NameEn, it.ImageURL,
 			it.PackUnit, it.Qty, it.MRP, it.UnitPrice, it.LineTotal,
 		)
 		if err != nil {

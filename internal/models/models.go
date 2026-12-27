@@ -365,3 +365,47 @@ type MerchantLedgerEntry struct {
 	CreatedBy    string          `json:"createdBy"`
 	CreatedAt    time.Time       `json:"createdAt"`
 }
+
+// CartItemRecord persists a user's cart line reference in Postgres/store.
+type CartItemRecord struct {
+	UserID    string    `json:"userId"`
+	ProductID string    `json:"productId"`
+	VariantID string    `json:"variantId"`
+	Qty       int       `json:"qty"`
+	CreatedAt time.Time `json:"createdAt"`
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+// CartLineResponse represents an authoritative hydrated cart item returned to clients.
+type CartLineResponse struct {
+	ProductID string  `json:"productId"`
+	VariantID string  `json:"variantId,omitempty"`
+	SKU       string  `json:"sku"`
+	NameEn    string  `json:"nameEn"`
+	NameTa    string  `json:"nameTa"`
+	Brand     string  `json:"brand"`
+	ImageURL  string  `json:"imageUrl"`
+	PackUnit  string  `json:"packUnit"`
+	Qty       int     `json:"qty"`
+	Rate      float64 `json:"rate"`
+	MRP       float64 `json:"mrp"`
+	GstSlab   int     `json:"gstSlab"`
+	GstAmount float64 `json:"gstAmount"`
+	LineTotal float64 `json:"lineTotal"`
+	TierLabel string  `json:"tierLabel"`
+	HSN       string  `json:"hsn"`
+}
+
+// CartResponse mirrors the frontend Cart state with authoritative DB-hydrated totals.
+type CartResponse struct {
+	Items               []CartLineResponse `json:"items"`
+	ItemCount           int                `json:"itemCount"`
+	Subtotal            float64            `json:"subtotal"`
+	Cgst                float64            `json:"cgst"`
+	Sgst                float64            `json:"sgst"`
+	TotalGst            float64            `json:"totalGst"`
+	DeliveryFreight     float64            `json:"deliveryFreight"`
+	Total               float64            `json:"total"`
+	KhataAvailable      float64            `json:"khataAvailable"`
+	KhataUtilizationPct float64            `json:"khataUtilizationPct"`
+}

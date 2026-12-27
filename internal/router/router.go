@@ -50,7 +50,8 @@ func newWithDeps(cfg config.Config, repos repository.Repositories, mailSender ma
 
 	authHandler := handlers.NewAuthHandler(repos.Users, repos.RefreshTokens, repos.Merchants, repos.Addresses, mailSender, jwtMgr, cfg.RefreshTTL, cfg.Env)
 	productHandler := handlers.NewProductHandler(repos.Products, repos.Categories, repos.Offers, cfg.UploadDir)
-	orderHandler := handlers.NewOrderHandler(repos.Orders, repos.Products, repos.Users, repos.Merchants, repos.Offers, repos.Addresses, orderNotifier)
+	cartHandler := handlers.NewCartHandler(repos.Carts, repos.Products, repos.Users, repos.Merchants, repos.Offers)
+	orderHandler := handlers.NewOrderHandler(repos.Orders, repos.Products, repos.Users, repos.Merchants, repos.Offers, repos.Addresses, repos.Carts, orderNotifier)
 	merchantHandler := handlers.NewMerchantHandler(repos.Merchants, repos.Users, repos.Addresses)
 	offerHandler := handlers.NewOfferHandler(repos.Offers, repos.Products, repos.Merchants, repos.Users)
 	addressHandler := handlers.NewAddressHandler(repos.Addresses, repos.Users)
@@ -117,6 +118,13 @@ func newWithDeps(cfg config.Config, repos repository.Repositories, mailSender ma
 			authed.PATCH("/addresses/:id", addressHandler.UpdateAddress)
 			authed.PATCH("/addresses/:id/default", addressHandler.SetDefaultAddress)
 			authed.DELETE("/addresses/:id", addressHandler.DeleteAddress)
+
+			authed.GET("/cart", cartHandler.GetCart)
+			authed.POST("/cart/items", cartHandler.AddItem)
+			authed.PATCH("/cart/items", cartHandler.UpdateItem)
+			authed.POST("/cart/merge", cartHandler.MergeCart)
+			authed.DELETE("/cart/items/:productId", cartHandler.RemoveItem)
+			authed.DELETE("/cart", cartHandler.ClearCart)
 
 			authed.POST("/orders", orderHandler.PlaceUserOrder)
 			authed.GET("/orders", orderHandler.ListMyOrders)

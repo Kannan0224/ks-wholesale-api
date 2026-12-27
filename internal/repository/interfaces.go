@@ -2,6 +2,7 @@ package repository
 
 import (
 	"errors"
+	"strings"
 	"time"
 
 	"ks-wholesale-api/internal/models"
@@ -135,12 +136,27 @@ type AddressRepository interface {
 	Delete(id, userID string) error
 }
 
+type CartRepository interface {
+	ListByUser(userID string) ([]models.CartItemRecord, error)
+	UpsertItem(userID, productID, variantID string, qty int) error
+	AddOrIncrement(userID, productID, variantID string, delta int, maxStock int) error
+	MergeItems(userID string, items []models.CartItemRecord, replace bool, maxStockByKey map[string]int) error
+	RemoveItem(userID, productID, variantID string) error
+	Clear(userID string) error
+}
+
+// CartLineKey builds a stable composite key for cart items across store and handlers.
+func CartLineKey(productID, variantID string) string {
+	return strings.TrimSpace(productID) + "|" + strings.TrimSpace(variantID)
+}
+
 // Repositories groups domain repositories constructed by RepositoryFactory.
 type Repositories struct {
 	Categories    CategoryRepository
 	Users         UserRepository
 	RefreshTokens RefreshTokenRepository
 	Addresses     AddressRepository
+	Carts         CartRepository
 	Products      ProductRepository
 	Orders        OrderRepository
 	Merchants     MerchantRepository

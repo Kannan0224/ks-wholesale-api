@@ -26,6 +26,7 @@ type OrderHandler struct {
 	merchants repository.MerchantRepository
 	offers    repository.OfferRepository
 	addresses repository.AddressRepository
+	carts     repository.CartRepository
 	notifier  *mailer.OrderNotifier
 }
 
@@ -36,6 +37,7 @@ func NewOrderHandler(
 	merchants repository.MerchantRepository,
 	offers repository.OfferRepository,
 	addresses repository.AddressRepository,
+	carts repository.CartRepository,
 	notifier ...*mailer.OrderNotifier,
 ) *OrderHandler {
 	var orderNotifier *mailer.OrderNotifier
@@ -49,6 +51,7 @@ func NewOrderHandler(
 		merchants: merchants,
 		offers:    offers,
 		addresses: addresses,
+		carts:     carts,
 		notifier:  orderNotifier,
 	}
 }
@@ -222,6 +225,9 @@ func (h *OrderHandler) PlaceUserOrder(c *gin.Context) {
 		}
 	}
 
+	if h.carts != nil {
+		_ = h.carts.Clear(user.ID)
+	}
 	if h.notifier != nil {
 		h.notifier.NotifyOrderPlaced(created)
 	}

@@ -20,8 +20,9 @@ type snapshot struct {
 	Products   []models.Product             `json:"products"`
 	Orders     []models.Order               `json:"orders"`
 	Merchants  []models.Merchant            `json:"merchants"`
-	Ledgers    []models.MerchantLedgerEntry `json:"ledgers"`
-	Offers        []models.SpecialOffer         `json:"offers"`
+	Ledgers       []models.MerchantLedgerEntry    `json:"ledgers"`
+	Offers        []models.SpecialOffer           `json:"offers"`
+	CartItems     []models.CartItemRecord         `json:"cartItems,omitempty"`
 	RefreshTokens []repository.RefreshTokenRecord `json:"refreshTokens,omitempty"`
 }
 
@@ -38,6 +39,7 @@ type DataStore struct {
 	merchants     []models.Merchant
 	ledgers       []models.MerchantLedgerEntry
 	offers        []models.SpecialOffer
+	cartItems     []models.CartItemRecord
 	otps          map[string]repository.OTPRecord
 	refreshTokens []repository.RefreshTokenRecord
 }
@@ -71,6 +73,7 @@ func (ds *DataStore) loadFromDisk() error {
 	ds.merchants = snap.Merchants
 	ds.ledgers = snap.Ledgers
 	ds.offers = snap.Offers
+	ds.cartItems = snap.CartItems
 	ds.refreshTokens = snap.RefreshTokens
 	return nil
 }
@@ -91,6 +94,7 @@ func (ds *DataStore) saveToDiskLocked() error {
 		Merchants:  ds.merchants,
 		Ledgers:       ds.ledgers,
 		Offers:        ds.offers,
+		CartItems:     ds.cartItems,
 		RefreshTokens: ds.refreshTokens,
 	}
 	raw, err := json.MarshalIndent(snap, "", "  ")

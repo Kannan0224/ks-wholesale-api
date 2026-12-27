@@ -1222,3 +1222,106 @@ func TestProductPackVariantsOrderAndDelete(t *testing.T) {
 		t.Fatalf("expected 404 on second delete, got %d", delAgain.Code)
 	}
 }
+
+func TestPersistentCartMergeUpdateAndClearOnOrder(t *testing.T) {
+	h, mailMock := setupTestServer(t)
+	adminToken := loginWithMailOTP(t, h, mailMock, "9999999999")
+	userToken := loginWithMailOTP(t, h, mailMock, "9876543210")
+
+	// 1. Unauthenticated /cart must be rejected.
+	unauthRec := doJSON(t, h, http.MethodGet, "/api/v1/cart", "", nil)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated cart GET, got %d", unauthRec.Code)
+	}
+
+	// Create a second varianted product to verify variant-specific cart persistence.
+	createRec := doJSON(t, h, http.MethodPost, "/api/v1/admin/products", adminToken, map[string]any{
+		"nameEn":   "Guntur Chilli",
+		"brand":    "Jivena Spices",
+		"category": "Salt & Spices",
+		"imageUrl": "https://example.com/chilli.jpg",
+		"variants": []map[string]any{
+			{"packUnit": "500g", "mrp": 120, "discountType": "none", "discountValue": 0, "stockQty": 4, "isDefault": true},
+			{"packUnit": "1kg", "mrp": 220, "discountType": "flat", "discountValue": 20, "stockQty": 10},
+		},
+	})
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 create variant product, got %d: %s", createRec.Code, createRec.Body.String())
+	}
+	var createdProd struct {
+		Product models.Product `json:"product"`
+	}
+	_ = json.Unmarshal(createRec.Body.Bytes(), &createdProd)
+	v500 := createdProd.Product.Variants[0]
+	v1kg := createdProd.Product.Variants[1]
+
+	// 2. Add base item (prod-001) and verify it persists on GET /cart.
+	addRec := doJSON(t, h, http.MethodPost, "/api/v1/cart/items", userToken, map[string]any{
+		"productId": "prod-001",
+		"qty":       2,
+	})
+	if addRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 add cart item, got %d: %s", addRec.Code, addRec.Body.String())
+	}
+
+	// 3. Merge guest cart: combines prod-001 (+1 -> 3), adds capped v500 (10 -> stock 4), adds v1kg (2), skips missing ID.
+	mergeRec := doJSON(t, h, http.MethodPost, "/api/v1/cart/merge", userToken, map[string]any{
+		"items": []map[string]any{
+			{"productId": "prod-001", "qty": 1},
+			{"productId": createdProd.Product.ID, "variantId": v500.ID, "qty": 10},
+			{"productId": createdProd.Product.ID, "variantId": v1kg.ID, "qty": 2},
+			{"productId": "non-existent-id", "qty": 5},
+		},
+	})
+	if mergeRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 merge cart, got %d: %s", mergeRec.Code, mergeRec.Body.String())
+	}
+
+	var cartPayload struct {
+		Cart models.CartResponse `json:"cart"`
+	}
+	_ = json.Unmarshal(mergeRec.Body.Bytes(), &cartPayload)
+	if len(cartPayload.Cart.Items) != 3 || cartPayload.Cart.ItemCount != 9 {
+		t.Fatalf("expected 3 lines / 9 total units after merge, got %+v", cartPayload.Cart)
+	}
+
+	// 4. Remove only v500 variant via query param, verify v1kg and prod-001 remain on fresh GET /cart.
+	delRec := doJSON(t, h, http.MethodDelete, "/api/v1/cart/items/"+createdProd.Product.ID+"?variantId="+v500.ID, userToken, nil)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 delete variant item, got %d: %s", delRec.Code, delRec.Body.String())
+	}
+
+	// Update v1kg qty to 1 via PATCH.
+	patchRec := doJSON(t, h, http.MethodPatch, "/api/v1/cart/items", userToken, map[string]any{
+		"productId": createdProd.Product.ID,
+		"variantId": v1kg.ID,
+		"qty":       1,
+	})
+	if patchRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 patch cart item, got %d: %s", patchRec.Code, patchRec.Body.String())
+	}
+
+	getRec := doJSON(t, h, http.MethodGet, "/api/v1/cart", userToken, nil)
+	_ = json.Unmarshal(getRec.Body.Bytes(), &cartPayload)
+	if len(cartPayload.Cart.Items) != 2 || cartPayload.Cart.ItemCount != 4 {
+		t.Fatalf("expected 2 lines / 4 units on GET /cart, got %+v", cartPayload.Cart)
+	}
+
+	// 5. Placing an order automatically clears the persisted DB cart.
+	ordRec := doJSON(t, h, http.MethodPost, "/api/v1/orders", userToken, map[string]any{
+		"paymentMode":  "cod",
+		"dispatchSlot": "Morning",
+		"items": []map[string]any{
+			{"productId": "prod-001", "qty": 3},
+		},
+	})
+	if ordRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 place order, got %d: %s", ordRec.Code, ordRec.Body.String())
+	}
+
+	afterOrderRec := doJSON(t, h, http.MethodGet, "/api/v1/cart", userToken, nil)
+	_ = json.Unmarshal(afterOrderRec.Body.Bytes(), &cartPayload)
+	if len(cartPayload.Cart.Items) != 0 || cartPayload.Cart.ItemCount != 0 {
+		t.Fatalf("expected DB cart to be cleared after checkout, got %+v", cartPayload.Cart)
+	}
+}
